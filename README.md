@@ -16,7 +16,7 @@ Early development. The repository holds a skeleton: a daemon that serves a healt
 - A Rust daemon with a web interface, deployed with Docker Compose
 - Provider adapters for OpenFace and Pirate Face, with room for others
 - Downloads over BitTorrent, WebSeeds and HTTP(S), verified by SHA-256
-- Fast staging storage, with verified migration to a bulk archive over NFS
+- Fast download storage, with verified migration to bulk archive storage, local or networked
 - Optional VPN routing through gluetun
 
 See [SPEC.md](SPEC.md) for the full specification and [branding/](branding/README.md) for the brand kit.

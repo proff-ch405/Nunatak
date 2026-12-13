@@ -110,7 +110,9 @@ pub trait Provider: Send + Sync {
 
 **Signature caveat.** The signed digest is SHA-256 over Go's `json.Marshal` of the manifest with `attestations`, `summary` and `tier` cleared. Two consequences:
 1. **Tier is not covered by any signature.** It is catalog metadata we trust only as far as we trust the catalog server. The scorer must not treat tier as verified.
-2. Verifying attestations in Rust means reproducing Go's encoder byte for byte (struct field order, `omitempty`, HTML escaping of `<>&`, time format). We will do this with golden fixtures generated from OpenFace's own Go code and fail closed: an attestation we cannot reproduce counts as unverified, not invalid. Per-file SHA-256 checks do not depend on this and always run.
+2. Verifying attestations in Rust means reproducing Go's encoder byte for byte (struct field order, `omitempty`, HTML escaping of `<>&`, time format). This is deferred past the first release. When added, it will use golden fixtures generated from OpenFace's own Go code and fail closed: an attestation we cannot reproduce counts as unverified, not invalid.
+
+**First release.** Attestations are stored as received but not checked. Per-file SHA-256 checks always run. While a model is still on Hugging Face, Nunatak also compares the manifest's hashes with Hugging Face's own LFS SHA-256 values; any mismatch is flagged and blocks the download.
 
 ### Hugging Face
 
@@ -135,7 +137,9 @@ Pirate Face documents its API for agents and tools in `https://pirateface.co/ski
 
 **WebSeeds.** Pirate Face's WebSeeds redirect to Hugging Face links that expire after an hour, and libtorrent does not re-request a redirected WebSeed, so large files stall (reported by Flotilla). Nunatak fetches from Hugging Face directly over HTTPS instead (§6).
 
-Adapter rules: the documented cadence with backoff, a generic user agent, a local `.torrent` cache, and treating a listing as gone only after several consecutive refreshes say so. The key (for seeding points, submitting and terms acceptance) is optional and never sent anywhere but Pirate Face.
+Adapter rules: the documented cadence with backoff, a generic user agent, a local `.torrent` cache, and treating a listing as gone only after several consecutive refreshes say so. The key is optional and never sent anywhere but Pirate Face.
+
+**First release** works without a key: catalog, search, download, verify and seed. Models whose licence needs terms accepted are listed as needing a Pirate Face key and skipped. Key support (terms acceptance, then the seeding tracker for points) comes next; submitting torrents comes after that.
 
 ## 4. Torrent engine
 
@@ -252,7 +256,7 @@ Copy throughput and memory are bounded: fixed-size buffers and configurable conc
 ### Rolling migration (snapshots larger than the download volume)
 The download volume only has to hold data in flight, not whole models. When a snapshot is larger than its free budget, it is fetched in batches of files:
 
-1. The planner selects a batch of files that fits the reservation, using engine file priorities (or per-file HTTP jobs). Other files stay at priority 0.
+1. The planner sizes each batch automatically: it starts as many files as fit below the download volume's high-water mark (see Backpressure) and adds more as migrations free space. There is no batch-size setting. Selection uses engine file priorities (or per-file HTTP jobs); other files stay at priority 0. A single file larger than the whole download volume is written straight to the archive volume instead.
 2. As each file completes and its SHA-256 matches, it is copied to its final place on the archive volume and verified there, using the same steps as above.
 3. The engine is told the file's new location (libtorrent `rename_file` with an absolute path), so it keeps seeding that file from the archive. The download copy is then deleted and the space released for the next batch.
 4. When every file is in the archive, the torrent's save path is reset to the archive folder and the per-file overrides are cleared.
@@ -349,9 +353,3 @@ None of this can be tested in a cloud session or CI:
 - Multi-TB migration between volumes: throughput, resume after interruption, verify time, rolling migration.
 - VPN port forwarding through gluetun, including port changes.
 - Canonical-packed HTTP download passing an engine recheck against the OpenFace torrent.
-
-## 13. Open questions
-
-1. Default batch size for rolling migration.
-2. Whether to support Pirate Face's seeding points and submissions in the first release.
-3. Whether to verify OpenFace attestations at all in the first release, given the encoder-matching work.
