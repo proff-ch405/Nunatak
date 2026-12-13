@@ -246,10 +246,16 @@ pub async fn apply_full_sync(
         ..SyncStats::default()
     };
     let mut tx = pool.begin().await?;
-    let started: String = sqlx::query(concat!("SELECT ", now!()))
-        .fetch_one(&mut *tx)
-        .await?
-        .get(0);
+    // Timestamps cannot tell two syncs in the same millisecond apart; a
+    // counter can.
+    let generation: i64 = sqlx::query(
+        "UPDATE provider SET sync_generation = sync_generation + 1 WHERE id = ?1
+         RETURNING sync_generation",
+    )
+    .bind(provider_id)
+    .fetch_one(&mut *tx)
+    .await?
+    .get(0);
     let previous: i64 =
         sqlx::query("SELECT count(*) FROM listing WHERE provider_id = ?1 AND stale_count = 0")
             .bind(provider_id)
@@ -311,8 +317,9 @@ pub async fn apply_full_sync(
         let listing_id: i64 = sqlx::query(concat!(
             "INSERT INTO listing (provider_id, snapshot_id, external_id, tier, health, seeders,
                  leechers, verified_witnesses, security_status, raw_json, subset, size_bytes,
-                 file_count, ready, slice_min_seeders, provider_updated_at, stale_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ",
+                 file_count, ready, slice_min_seeders, provider_updated_at, seen_generation,
+                 stale_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0, ",
             now!(),
             ")
              ON CONFLICT (provider_id, external_id) DO UPDATE SET
@@ -330,6 +337,7 @@ pub async fn apply_full_sync(
                  ready = excluded.ready,
                  slice_min_seeders = excluded.slice_min_seeders,
                  provider_updated_at = excluded.provider_updated_at,
+                 seen_generation = excluded.seen_generation,
                  stale_count = 0,
                  updated_at = excluded.updated_at
              RETURNING id"
@@ -350,6 +358,7 @@ pub async fn apply_full_sync(
         .bind(item.ready)
         .bind(item.slice_min_seeders)
         .bind(&item.provider_updated_at)
+        .bind(generation)
         .fetch_one(&mut *tx)
         .await?
         .get(0);
@@ -363,10 +372,10 @@ pub async fn apply_full_sync(
     if previous == 0 || (items.len() as i64) * 2 >= previous {
         stats.marked_stale = sqlx::query(
             "UPDATE listing SET stale_count = stale_count + 1
-             WHERE provider_id = ?1 AND updated_at < ?2",
+             WHERE provider_id = ?1 AND seen_generation < ?2",
         )
         .bind(provider_id)
-        .bind(&started)
+        .bind(generation)
         .execute(&mut *tx)
         .await?
         .rows_affected();
