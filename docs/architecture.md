@@ -14,7 +14,7 @@ Facts about OpenFace below were read from its public repository (`openface-ai/op
 │                                                                 │
 │  nunatakd (Rust)                       nunatak-engine (child)   │
 │   ├ axum HTTP API + static web UI       ├ libtorrent 2.x        │
-│   ├ scheduler / job runner ─ Unix socket ┤ v1+v2 hybrid, WebSeeds│
+│   ├ scheduler / job runner ─ stdin/stdout┤ v1+v2 hybrid, WebSeeds│
 │   ├ provider adapters                    └ data on volumes        │
 │   ├ planner (scoring, budgets)                                   │
 │   ├ verifier, migrator, cleaner                                  │
@@ -164,14 +164,17 @@ pub trait TorrentEngine: Send + Sync {
 
 Implementation one is **libtorrent 2.x**, embedded in `nunatak-engine`:
 
-- A thin Rust wrapper over libtorrent's C++ API (via `cxx`), covering only what Nunatak uses: session settings, add/remove, file priorities, pause/resume, recheck, resume data, listen interfaces and the alert queue. libtorrent is linked from the distribution package in the Docker image.
-- nunatakd and the helper talk over a Unix socket with a small message protocol. Engine state reaches nunatakd as pushed events from libtorrent's alerts, not by polling.
-- Resume data is written by the helper to the local state volume, so a restart does not recheck 1000 torrents.
-- Implementation two is an in-memory fake for tests. The trait is kept so that a pure-Rust engine (for example `librqbit` once it supports BEP 52 and BEP 19, or our own) can replace libtorrent later without touching the rest of the daemon.
+- A thin C++ shim over libtorrent's API (`crates/nunatak-engine/cpp`), called from Rust through `cxx`. It covers only what Nunatak uses: session settings, add/remove, file priorities, pause/resume, recheck, connecting a peer, resume data, listen interfaces and the alert queue. libtorrent is linked from the distribution package (`libtorrent-rasterbar-dev` to build; the shared library is copied into the Docker image).
+- nunatakd starts the helper as a child process and talks to it over the child's standard input and output, one JSON message per line (`crates/nunatak-engine-proto`). There is no socket, so nothing else can reach the engine. Every request gets one reply; engine state reaches nunatakd as pushed events from libtorrent's alerts, not by polling. The helper's logs go to standard error and appear in nunatakd's log.
+- If the helper exits, nunatakd restarts it with a backoff of 1 s doubling to 60 s and reports the restarts at `GET /api/v1/engine`. If nunatakd dies, the helper sees its input close and shuts down by itself.
+- Resume data is written by the helper to `<data dir>/engine/resume`, on local storage, so a restart does not recheck 1000 torrents. It is saved every five minutes for torrents that changed, and at shutdown. Give the container time to stop (§11).
+- Torrents are named by their v2 info hash in hex when they have one, else their v1 hash. The name is fixed when the torrent is added.
+- **Built so far:** the helper, the protocol and client, and the supervisor in nunatakd. Tests run two real engines on 127.0.0.1 (download, file selection, magnet metadata, resume after restart). The trait above, and an in-memory fake for pipeline tests, come with the pipelines. The trait is kept so that a pure-Rust engine (for example `librqbit` once it supports BEP 52 and BEP 19, or our own) can replace libtorrent later without touching the rest of the daemon.
 
 Points to confirm **[server test]**:
 - **Scale.** 1000 seeding torrents in one session: memory, CPU, alert volume, tracker and DHT announce load. Nunatak decides the active set; libtorrent's own queueing limits are raised so they do not interfere.
-- **Disk I/O over NFS.** libtorrent 2.x defaults to memory-mapped I/O. It also offers a POSIX disk I/O backend, which is expected to behave better on network storage. Expose it as a per-install setting and pick the default after comparing both for memory use and throughput.
+- **Disk I/O over NFS.** libtorrent 2.x defaults to memory-mapped I/O. It also offers a POSIX disk I/O backend, which is expected to behave better on network storage. It is the `posix_disk_io` setting in `[engine]`, off by default; pick the default after comparing both for memory use and throughput.
+- **Listening in a container.** The default listens on `0.0.0.0` and `[::]`. Confirm both behave when the container has no IPv6, and behind gluetun.
 - **Adding already-verified data.** Add with resume data or the "seed mode" flag only after Nunatak has verified every file itself; otherwise let the engine recheck.
 - **Relocation after migration.** After Nunatak copies and verifies (§6), point the torrent at the new path with `move_storage` in "reset save path" mode, so libtorrent does not move files itself. Confirm it resumes seeding without a recheck.
 - **Hybrid torrents and pad files.** libtorrent 2.x handles BEP 47 pad files without writing them to disk. Confirm that a canonical-packed snapshot laid out by Nunatak passes a recheck.

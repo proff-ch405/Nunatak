@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod config;
 pub mod db;
+pub mod engine;
 pub mod providers;
 pub mod storage;
 
@@ -15,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
 use sqlx::SqlitePool;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
@@ -32,6 +33,7 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub volumes: Arc<Vec<VolumeSpec>>,
     pub probe: Arc<RwLock<Option<ProbeReport>>>,
+    pub engine: watch::Receiver<engine::Status>,
 }
 
 impl AppState {
@@ -40,7 +42,14 @@ impl AppState {
             pool,
             volumes: Arc::new(volumes),
             probe: Arc::new(RwLock::new(None)),
+            engine: watch::channel(engine::Status::new(engine::State::Disabled)).1,
         }
+    }
+
+    /// Reports the engine's status from `status`.
+    pub fn with_engine(mut self, status: watch::Receiver<engine::Status>) -> Self {
+        self.engine = status;
+        self
     }
 }
 
@@ -122,6 +131,10 @@ async fn get_catalog(
     }
 }
 
+async fn get_engine(State(state): State<AppState>) -> Json<engine::Status> {
+    Json(state.engine.borrow().clone())
+}
+
 /// Probes every volume, scans usage and records the results. Blocking
 /// filesystem work runs on a blocking thread.
 pub async fn refresh_storage(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
@@ -190,7 +203,8 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
     let api = Router::new()
         .route("/storage", get(get_storage))
         .route("/providers", get(get_providers))
-        .route("/catalog", get(get_catalog));
+        .route("/catalog", get(get_catalog))
+        .route("/engine", get(get_engine));
 
     Router::new()
         .route("/healthz", get(healthz))

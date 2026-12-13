@@ -9,7 +9,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 ## Status
 
-Early development. The daemon serves a health check, a placeholder web page and a read-only JSON API. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly into its database. It does not download, seed or archive anything yet.
+Early development. The daemon serves a health check, a placeholder web page and a read-only JSON API. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits; nothing adds torrents to it yet. It does not download, seed or archive anything yet.
 
 ## Planned
 
@@ -23,7 +23,11 @@ See [SPEC.md](SPEC.md) for the full specification, [docs/architecture.md](docs/a
 
 ## Development
 
-You need Rust (the version is pinned in `rust-toolchain.toml`; `rustup` installs it on first use), Node.js 22 with npm, and Docker for the image.
+You need Rust (the version is pinned in `rust-toolchain.toml`; `rustup` installs it on first use), Node.js 22 with npm, and Docker for the image. The torrent engine also needs a C++ compiler, `pkg-config` and libtorrent 2.x. On Debian or Ubuntu:
+
+```bash
+sudo apt-get install g++ pkg-config libtorrent-rasterbar-dev
+```
 
 Build and test the daemon:
 
@@ -44,10 +48,10 @@ npm test
 npm run build
 ```
 
-Run the daemon from the repository root. It serves the built UI from `web/dist` and listens on `127.0.0.1:8080`:
+Run the daemon from the repository root. It serves the built UI from `web/dist` and listens on `127.0.0.1:8080`. It looks for the engine helper next to its own binary, so build both:
 
 ```bash
-cargo run -p nunatakd
+cargo build -p nunatak-engine && cargo run -p nunatakd
 ```
 
 For UI work, run the Vite dev server alongside the daemon. It proxies `/healthz` and `/api` to the daemon:
@@ -60,10 +64,10 @@ Build and run the image:
 
 ```bash
 docker build --platform linux/amd64 -t nunatak:dev .
-docker run --rm -p 8080:8080 nunatak:dev
+docker run --rm -p 8080:8080 -p 6881:6881/tcp -p 6881:6881/udp nunatak:dev
 ```
 
-Then open http://localhost:8080. The health check is at http://localhost:8080/healthz. The API has `/api/v1/storage`, `/api/v1/providers` and `/api/v1/catalog` (filters: `q`, `repo_type`, `tier`, `health`, `include_stale`, `limit`, `offset`).
+Then open http://localhost:8080. The health check is at http://localhost:8080/healthz. The API has `/api/v1/storage`, `/api/v1/providers`, `/api/v1/engine` and `/api/v1/catalog` (filters: `q`, `repo_type`, `tier`, `health`, `include_stale`, `limit`, `offset`).
 
 ## Configuration
 
@@ -103,6 +107,27 @@ enabled = true
 url = "https://openface.co"
 interval_minutes = 60   # at least 10
 ```
+
+Torrent engine settings are optional too. These are the defaults:
+
+```toml
+[engine]
+enabled = true
+listen_port = 6881          # for incoming peers, TCP and UDP
+# listen_interfaces = "0.0.0.0:6881"   # replaces listen_port: libtorrent's own syntax
+outgoing_interface = ""     # a device such as "tun0" to pin peer traffic to; empty means any
+dht = true
+lsd = true                  # local peer discovery
+upnp = false
+natpmp = false
+download_rate_limit = 0     # per second, such as "50 MB"; 0 means no limit
+upload_rate_limit = 0
+connections_limit = 0       # 0 keeps libtorrent's default
+posix_disk_io = false       # plain reads and writes instead of memory-mapped files
+# binary = "/path/to/nunatak-engine"   # default: next to nunatakd, then PATH
+```
+
+The engine keeps its resume data in `<data dir>/engine`. When it stops it saves resume data, which can take several seconds with many torrents, so give the container time to stop (`stop_grace_period: 60s` in Compose).
 
 ## License
 

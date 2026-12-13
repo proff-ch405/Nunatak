@@ -21,6 +21,9 @@
 //! enabled = true
 //! url = "https://openface.co"
 //! interval_minutes = 60
+//!
+//! [engine]            # optional; see `engine::Settings` for every key
+//! listen_port = 6881
 //! ```
 
 use std::net::SocketAddr;
@@ -28,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::engine;
 use crate::providers::openface;
 use crate::storage::{self, VolumeSpec};
 
@@ -133,6 +137,8 @@ pub struct FileConfig {
     pub volumes: Vec<VolumeSpec>,
     #[serde(default)]
     pub openface: openface::Settings,
+    #[serde(default)]
+    pub engine: engine::Settings,
 }
 
 /// Reads and checks the config file. A missing file means defaults and no
@@ -263,6 +269,23 @@ mod tests {
         assert_eq!(file.openface.url, openface::DEFAULT_URL);
         // Intervals below ten minutes are raised to ten.
         assert_eq!(file.openface.interval().as_secs(), 600);
+    }
+
+    #[test]
+    fn engine_settings_parse() {
+        let file = parse_file(
+            Path::new("t.toml"),
+            "[engine]\nlisten_port = 51413\ndht = false\ndownload_rate_limit = \"50 MB\"\n",
+        )
+        .unwrap();
+        assert_eq!(file.engine.listen_port, 51413);
+        assert!(!file.engine.dht && file.engine.lsd);
+        assert_eq!(file.engine.download_rate_limit, 50_000_000);
+        assert_eq!(file.engine.upload_rate_limit, 0);
+        assert!(matches!(
+            parse_file(Path::new("t.toml"), "[engine]\nport = 1\n"),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]
