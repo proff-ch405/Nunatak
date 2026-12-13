@@ -19,14 +19,25 @@ RUN npm run build
 # same Rust version, and the file's rustfmt and clippy components are not
 # needed to build. Keep the tag in step with rust-toolchain.toml.
 FROM ${RUST_IMAGE} AS daemon
+# The torrent engine embeds libtorrent 2.x from Debian.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends g++ pkg-config libtorrent-rasterbar-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p nunatakd \
+    cargo build --release --locked -p nunatakd -p nunatak-engine \
     && install -D target/release/nunatakd /out/nunatakd \
+    && install -D target/release/nunatak-engine /out/nunatak-engine \
     && install -d -o 65532 -g 65532 /out/data
+# The runtime image has libstdc++ and OpenSSL but not libtorrent.
+RUN multiarch="$(gcc -print-multiarch)" \
+    && install -D -m 0644 "/usr/lib/$multiarch/libtorrent-rasterbar.so.2.0" \
+       "/out/lib/$multiarch/libtorrent-rasterbar.so.2.0"
 
 # --- Runtime ----------------------------------------------------------------
 FROM ${RUNTIME_IMAGE}
@@ -35,7 +46,8 @@ LABEL org.opencontainers.image.title="Nunatak" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/proff-ch405/nunatak"
 
-COPY --from=daemon /out/nunatakd /usr/local/bin/nunatakd
+COPY --from=daemon /out/nunatakd /out/nunatak-engine /usr/local/bin/
+COPY --from=daemon /out/lib/ /usr/lib/
 COPY --from=web /src/web/dist /usr/share/nunatak/web
 # Database and config. Mount a local volume here, not a network share.
 COPY --from=daemon --chown=65532:65532 /out/data /var/lib/nunatak
@@ -48,6 +60,7 @@ ENV NUNATAK_BIND=0.0.0.0:8080 \
 # The distroless "nonroot" user (65532), named numerically so that
 # runtimes can verify it is not root.
 USER 65532:65532
-EXPOSE 8080
+# Web UI and API; BitTorrent peers (set with listen_port in [engine]).
+EXPOSE 8080 6881/tcp 6881/udp
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/nunatakd"]

@@ -47,7 +47,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "no storage volumes are configured"
         );
     }
-    let state = AppState::new(pool, volumes);
+    let mut state = AppState::new(pool, volumes);
+    let engine = if file.engine.enabled {
+        let supervisor =
+            nunatakd::engine::start(file.engine.clone(), config.data_dir.join("engine"));
+        state = state.with_engine(supervisor.status());
+        Some(supervisor)
+    } else {
+        tracing::info!("the torrent engine is turned off in the config file");
+        None
+    };
     if file.openface.enabled {
         tokio::spawn(nunatakd::providers::openface::run(
             state.pool.clone(),
@@ -80,6 +89,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    if let Some(engine) = engine {
+        engine.stop().await;
+    }
     state.pool.close().await;
     tracing::info!("nunatakd stopped");
     Ok(())

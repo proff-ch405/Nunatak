@@ -26,10 +26,15 @@ Optional advice for common setups. Nunatak does not require any of these; it pro
 - Unprivileged containers shift user IDs (container 1000 is host 101000 by default). The share must allow the shifted ID, or the container needs a matching ID map.
 - A VPN container needs `/dev/net/tun` passed through and `NET_ADMIN`. WireGuard needs its module loaded on the host kernel.
 
+## BitTorrent port
+
+- Peers reach the engine on `listen_port` (6881 by default), TCP and UDP. Publish both on the container, and forward the port on your router if you want incoming connections without a VPN. Without incoming connections Nunatak still downloads, but it reaches fewer peers and seeds less.
+- Give the container time to stop: `stop_grace_period: 60s` in Compose. The engine saves resume data at shutdown so the next start does not recheck every torrent. Docker's default of 10 seconds can cut that short.
+
 ## VPN (gluetun)
 
 - Put Nunatak in gluetun's network namespace and publish Nunatak's UI port on the gluetun service.
-- To get a forwarded port, enable port forwarding in gluetun for providers that support it and give Nunatak gluetun's control address. Nunatak follows port changes. **[test]**
+- To get a forwarded port, enable port forwarding in gluetun for providers that support it. For now, set `listen_port` in `[engine]` to the forwarded port. Following gluetun's port as it changes is planned. **[test]**
 - If replies to your LAN or private network are blocked, list those ranges in `FIREWALL_OUTBOUND_SUBNETS`.
 
 ## Reaching the UI from elsewhere
