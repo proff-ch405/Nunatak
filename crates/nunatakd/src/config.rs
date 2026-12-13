@@ -1,30 +1,63 @@
 //! Daemon configuration.
 //!
-//! Configuration is read from environment variables for now. A file-based
-//! format will follow once the settings it needs to hold are decided.
+//! Process settings (bind address, folders) come from environment variables.
+//! Storage volumes come from a TOML file, by default `nunatak.toml` in the
+//! data directory:
+//!
+//! ```toml
+//! [[volume]]
+//! name = "fast"
+//! path = "/data/fast"
+//! roles = ["download"]
+//! budget = "800 GB"
+//!
+//! [[volume]]
+//! name = "bulk"
+//! path = "/data/bulk"
+//! roles = ["archive"]
+//! budget = "40 TB"
+//! ```
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::storage::{self, VolumeSpec};
 
 /// Environment variable holding the address the HTTP server binds to.
 pub const BIND_ENV: &str = "NUNATAK_BIND";
 /// Environment variable holding the directory of the built web UI.
 pub const WEB_DIR_ENV: &str = "NUNATAK_WEB_DIR";
+/// Environment variable holding the data directory (database and default
+/// config file). It must be on local storage, not a network share.
+pub const DATA_DIR_ENV: &str = "NUNATAK_DATA_DIR";
+/// Environment variable holding the path of the config file.
+pub const CONFIG_ENV: &str = "NUNATAK_CONFIG";
 
 /// Default bind address: loopback only, so a bare run is not exposed.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 /// Default web UI directory, relative to the working directory.
 pub const DEFAULT_WEB_DIR: &str = "web/dist";
+/// Default data directory, relative to the working directory.
+pub const DEFAULT_DATA_DIR: &str = "data";
+/// Default config file name inside the data directory.
+pub const CONFIG_FILE: &str = "nunatak.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub bind: SocketAddr,
     pub web_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub config_file: PathBuf,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidBind { value: String, reason: String },
+    Read { path: PathBuf, reason: String },
+    Parse { path: PathBuf, reason: String },
+    Storage { path: PathBuf, reason: String },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -32,6 +65,19 @@ impl std::fmt::Display for ConfigError {
         match self {
             ConfigError::InvalidBind { value, reason } => {
                 write!(f, "{BIND_ENV}={value:?} is not a socket address: {reason}")
+            }
+            ConfigError::Read { path, reason } => {
+                write!(f, "cannot read {}: {reason}", path.display())
+            }
+            ConfigError::Parse { path, reason } => {
+                write!(f, "{} is not valid: {reason}", path.display())
+            }
+            ConfigError::Storage { path, reason } => {
+                write!(
+                    f,
+                    "storage settings in {} are not valid: {reason}",
+                    path.display()
+                )
             }
         }
     }
@@ -58,8 +104,54 @@ impl Config {
         let web_dir = lookup(WEB_DIR_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_WEB_DIR));
-        Ok(Self { bind, web_dir })
+        let data_dir = lookup(DATA_DIR_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+        let config_file = lookup(CONFIG_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join(CONFIG_FILE));
+        Ok(Self {
+            bind,
+            web_dir,
+            data_dir,
+            config_file,
+        })
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    #[serde(default, rename = "volume")]
+    volumes: Vec<VolumeSpec>,
+}
+
+/// Reads and checks the storage volumes in the config file. A missing file
+/// means no volumes: the daemon still runs and reports that storage is not set up.
+pub fn load_volumes(path: &Path) -> Result<Vec<VolumeSpec>, ConfigError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(ConfigError::Read {
+                path: path.into(),
+                reason: e.to_string(),
+            });
+        }
+    };
+    parse_volumes(path, &text)
+}
+
+fn parse_volumes(path: &Path, text: &str) -> Result<Vec<VolumeSpec>, ConfigError> {
+    let file: FileConfig = toml::from_str(text).map_err(|e| ConfigError::Parse {
+        path: path.into(),
+        reason: e.to_string(),
+    })?;
+    storage::validate(&file.volumes).map_err(|e| ConfigError::Storage {
+        path: path.into(),
+        reason: e.to_string(),
+    })?;
+    Ok(file.volumes)
 }
 
 #[cfg(test)]
@@ -71,6 +163,86 @@ mod tests {
         let config = Config::from_lookup(|_| None).unwrap();
         assert_eq!(config.bind, DEFAULT_BIND.parse().unwrap());
         assert_eq!(config.web_dir, PathBuf::from(DEFAULT_WEB_DIR));
+        assert_eq!(config.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
+        assert_eq!(
+            config.config_file,
+            PathBuf::from(DEFAULT_DATA_DIR).join(CONFIG_FILE)
+        );
+    }
+
+    #[test]
+    fn config_file_follows_data_dir_unless_set() {
+        let config =
+            Config::from_lookup(|key| (key == DATA_DIR_ENV).then(|| "/var/lib/n".into())).unwrap();
+        assert_eq!(config.config_file, PathBuf::from("/var/lib/n/nunatak.toml"));
+        let config = Config::from_lookup(|key| match key {
+            DATA_DIR_ENV => Some("/var/lib/n".into()),
+            CONFIG_ENV => Some("/etc/nunatak.toml".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.config_file, PathBuf::from("/etc/nunatak.toml"));
+    }
+
+    #[test]
+    fn volumes_parse_from_toml() {
+        let text = r#"
+            [[volume]]
+            name = "fast"
+            path = "/data/fast"
+            roles = ["download"]
+            budget = "800 GB"
+
+            [[volume]]
+            name = "bulk"
+            path = "/data/bulk"
+            roles = ["archive"]
+            budget = 40000000000000
+        "#;
+        let vols = parse_volumes(Path::new("t.toml"), text).unwrap();
+        assert_eq!(vols.len(), 2);
+        assert_eq!(vols[0].budget, 800_000_000_000);
+        assert_eq!(vols[1].budget, 40_000_000_000_000);
+        assert_eq!(vols[1].roles, vec![storage::Role::Archive]);
+    }
+
+    #[test]
+    fn bad_volume_files_are_rejected() {
+        let p = Path::new("t.toml");
+        // Unknown key.
+        assert!(matches!(
+            parse_volumes(
+                p,
+                "[[volume]]\nname = \"a\"\npath = \"/a\"\nroles = [\"download\", \"archive\"]\nbudget = 1\nspeed = \"fast\"\n"
+            ),
+            Err(ConfigError::Parse { .. })
+        ));
+        // Unknown role.
+        assert!(matches!(
+            parse_volumes(
+                p,
+                "[[volume]]\nname = \"a\"\npath = \"/a\"\nroles = [\"cache\"]\nbudget = 1\n"
+            ),
+            Err(ConfigError::Parse { .. })
+        ));
+        // Parses, but no archive role anywhere.
+        assert!(matches!(
+            parse_volumes(
+                p,
+                "[[volume]]\nname = \"a\"\npath = \"/a\"\nroles = [\"download\"]\nbudget = \"1 GB\"\n"
+            ),
+            Err(ConfigError::Storage { .. })
+        ));
+    }
+
+    #[test]
+    fn missing_file_means_no_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            load_volumes(&dir.path().join("none.toml"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

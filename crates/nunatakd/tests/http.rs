@@ -36,6 +36,16 @@ mod tempdir {
     }
 }
 
+async fn app(web: &std::path::Path, volumes: Vec<nunatakd::storage::VolumeSpec>) -> axum::Router {
+    let pool = nunatakd::db::open_in_memory().await.unwrap();
+    nunatakd::storage::ledger::sync_volumes(&pool, &volumes)
+        .await
+        .unwrap();
+    let state = nunatakd::AppState::new(pool, volumes);
+    nunatakd::refresh_storage(&state).await.unwrap();
+    nunatakd::router(web, state)
+}
+
 async fn get(app: axum::Router, uri: &str) -> (StatusCode, Option<String>, Vec<u8>) {
     let response = app
         .oneshot(Request::get(uri).body(Body::empty()).unwrap())
@@ -53,7 +63,7 @@ async fn get(app: axum::Router, uri: &str) -> (StatusCode, Option<String>, Vec<u
 #[tokio::test]
 async fn healthz_reports_status_and_version() {
     let web = tempdir::Dir::new();
-    let (status, content_type, body) = get(nunatakd::router(web.path()), "/healthz").await;
+    let (status, content_type, body) = get(app(web.path(), vec![]).await, "/healthz").await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(content_type.as_deref(), Some("application/json"));
@@ -65,7 +75,7 @@ async fn healthz_reports_status_and_version() {
 #[tokio::test]
 async fn unknown_paths_fall_back_to_index() {
     let web = tempdir::Dir::new();
-    let (status, content_type, body) = get(nunatakd::router(web.path()), "/catalog/x").await;
+    let (status, content_type, body) = get(app(web.path(), vec![]).await, "/catalog/x").await;
 
     assert_eq!(status, StatusCode::OK);
     assert!(content_type.unwrap().starts_with("text/html"));
@@ -74,4 +84,55 @@ async fn unknown_paths_fall_back_to_index() {
             .unwrap()
             .contains("<title>t</title>")
     );
+}
+
+#[tokio::test]
+async fn storage_reports_volumes_probes_and_usage() {
+    use nunatakd::storage::{Role, VolumeSpec};
+    let web = tempdir::Dir::new();
+    let root = tempfile::tempdir().unwrap();
+    let (fast, bulk) = (root.path().join("fast"), root.path().join("bulk"));
+    std::fs::create_dir(&fast).unwrap();
+    std::fs::create_dir(&bulk).unwrap();
+    std::fs::create_dir_all(bulk.join("nunatak/torrents")).unwrap();
+    std::fs::write(bulk.join("nunatak/torrents/f.bin"), vec![7u8; 4096]).unwrap();
+    let volumes = vec![
+        VolumeSpec {
+            name: "fast".into(),
+            path: fast,
+            roles: vec![Role::Download],
+            budget: 1 << 30,
+        },
+        VolumeSpec {
+            name: "bulk".into(),
+            path: bulk,
+            roles: vec![Role::Archive],
+            budget: 1 << 40,
+        },
+    ];
+
+    let (status, _, body) = get(app(web.path(), volumes).await, "/api/v1/storage").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["configured"], true);
+    let vols = json["volumes"].as_array().unwrap();
+    assert_eq!(vols.len(), 2);
+    let bulk = vols.iter().find(|v| v["name"] == "bulk").unwrap();
+    assert_eq!(bulk["roles"], serde_json::json!(["archive"]));
+    assert!(bulk["used_bytes"].as_u64().unwrap() >= 4096);
+    assert_eq!(bulk["probe"]["ok"], true);
+    let pair = &json["pairs"][0];
+    assert_eq!(pair["hardlink"], true);
+    assert_eq!(pair["rename"], true);
+}
+
+#[tokio::test]
+async fn storage_without_volumes_says_so() {
+    let web = tempdir::Dir::new();
+    let (status, _, body) = get(app(web.path(), vec![]).await, "/api/v1/storage").await;
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["configured"], false);
+    assert_eq!(json["volumes"], serde_json::json!([]));
 }

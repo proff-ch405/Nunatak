@@ -10,8 +10,13 @@ publish = false
 
 [dependencies]
 axum = "0.8"
+rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+serde_json = "1"
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
+thiserror = "2.0.21"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync"] }
+toml = "1.2.3"
 tower-http = { version = "0.7", features = ["fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -19,6 +24,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 [dev-dependencies]
 http-body-util = "0.1"
 serde_json = "1"
+tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]
