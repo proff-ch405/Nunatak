@@ -236,6 +236,14 @@ Staging only has to hold data in flight, not whole models. When a snapshot is la
 
 A 2 TB model therefore needs only a few hundred GB of staging. The archive side receives large sequential copies instead of BitTorrent's scattered piece writes, which suits HDD pools. Seeding pieces that span a staging file and an archive file works because libtorrent resolves each file's path separately. **[server test]**
 
+### Backpressure
+When the archive accepts data more slowly than the internet delivers it, staging is the buffer between them. Nunatak measures sustained migration throughput per archive volume and acts on two staging thresholds:
+
+- **High-water mark** (default 80% of the staging budget): no new files are selected for download, and active downloads are rate-limited to the measured migration throughput.
+- **Low-water mark** (default 60%): normal selection resumes.
+
+Migration copies one large file at a time per archive volume by default, so the pool sees sequential writes, and it yields to seeding reads only by a configurable share. Read-back verification after each copy doubles archive I/O. It stays on by default, because it is the only proof that the archive copy is correct before the staging copy is deleted, but it can be deferred to the periodic re-verify for users who accept that risk. **[server test]**
+
 ### Clean up
 Candidates are ranked by lowest score. The cleaner never removes anything that is pinned, followed, `manual`, or above the protected-tier threshold, and never deletes a blob that another kept torrent still references. It prefers de-seeding to deleting, and deleting from staging (when an archive copy exists) to deleting from the archive. A hysteresis band (default 5% of budget) stops add/delete thrashing.
 
@@ -307,7 +315,7 @@ These apply to a common homelab setup: Docker inside a Proxmox LXC container, wi
 
 **NFS into an LXC container.** An unprivileged LXC container cannot mount NFS itself. The usual pattern is to mount the export on the Proxmox host and bind-mount it into the container (`mpN:`), then bind-mount it again into Docker. Unprivileged containers shift UIDs (container 1000 is host 101000 by default), so the NAS export must map that UID, or the container needs a matching ID map. Run Nunatak with a fixed UID and GID and document the mapping.
 
-**Staging placement.** BitTorrent writes pieces in a scattered order, which HDD pools handle poorly, especially over NFS. Staging on local NVMe or SSD on the Docker host takes those writes, and migration then turns them into sequential copies to the archive. Over 10 GbE NFS, migration (roughly 500 to 900 MB/s) is several times faster than a typical home internet connection, so staging drains faster than it fills. With rolling migration (§6), staging needs room for the files in flight plus some headroom, not for the largest model. A small SSD pool on the NAS is a workable alternative but adds a network hop to every write. **[server test]**
+**Staging placement.** BitTorrent writes pieces in a scattered order, which HDD pools handle poorly, especially over NFS. Staging on local NVMe or SSD on the Docker host takes those writes, and migration then turns them into sequential copies to the archive. The network is rarely the limit on migration; the archive pool's sustained write speed is. On a fast internet connection that speed can be lower than the download rate, so staging fills during long downloads and Nunatak must apply backpressure (§6). With rolling migration, staging needs room for the files in flight plus a buffer, not for the largest model. A small SSD pool on the NAS is a workable alternative but adds a network hop to every write. **[server test]**
 
 **NFS mount options.** NFS 4.2, `hard` mounts, large `rsize`/`wsize`, and `nconnect` where supported. Soft mounts can turn a network blip into silent write errors. **[server test]**
 
