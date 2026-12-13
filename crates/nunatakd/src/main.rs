@@ -38,7 +38,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("cannot create {}: {e}", config.data_dir.display()))?;
     let pool = db::open(&config.data_dir.join(db::DB_FILE)).await?;
 
-    let volumes = config::load_volumes(&config.config_file)?;
+    let file = config::load_file(&config.config_file)?;
+    let volumes = file.volumes;
     nunatakd::storage::ledger::sync_volumes(&pool, &volumes).await?;
     if volumes.is_empty() {
         tracing::warn!(
@@ -47,6 +48,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let state = AppState::new(pool, volumes);
+    if file.openface.enabled {
+        tokio::spawn(nunatakd::providers::openface::run(
+            state.pool.clone(),
+            file.openface.clone(),
+        ));
+    } else {
+        tracing::info!("OpenFace sync is turned off in the config file");
+    }
     tokio::spawn({
         let state = state.clone();
         async move {

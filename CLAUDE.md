@@ -26,6 +26,7 @@ Items 1 to 5 are confirmed by the maintainer. Design so they can change, and fla
 - Public read API and an ETag-cached catalog at `/api/v1/snapshot/catalog.jsonl`.
 - Manifests pin the upstream commit, list per-file SHA-256 and carry Ed25519 attestations.
 - Tier (0, 1, 2) and health are separate fields. Health follows seeder count: endangered 0-2, vulnerable 3-9, immortal 10 or more.
+- Very large datasets are split into parts: several entries share `repo@revision`, each with its own torrent and a `subset`. A few curated entries are placeholders (revision `main`, no files).
 - About 94% of the catalog is endangered, so that label alone is a weak ranking signal. Use seeder count and tier too.
 
 **Pirate Face** (https://pirateface.co/skill.md)
