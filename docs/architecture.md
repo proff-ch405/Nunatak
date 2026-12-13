@@ -226,6 +226,16 @@ Register verified torrents with the engine. Keep the active set within configure
 
 Copy throughput and memory are bounded: fixed-size buffers, one large file at a time per volume pair by default, configurable concurrency.
 
+### Rolling migration (snapshots larger than staging)
+Staging only has to hold data in flight, not whole models. When a snapshot is larger than the free staging budget, it is fetched in batches of files:
+
+1. The planner selects a batch of files that fits the staging reservation, using engine file priorities (or per-file HTTP jobs). Other files stay at priority 0.
+2. As each file completes and its SHA-256 matches, it is copied to its final place in the archive layout and verified there, using the same steps as above.
+3. The engine is told the file's new location (libtorrent `rename_file` with an absolute path), so it keeps seeding that file from the archive. The staging copy is then deleted and the space released for the next batch.
+4. When every file is in the archive, the torrent's save path is reset to the archive folder and the per-file overrides are cleared.
+
+A 2 TB model therefore needs only a few hundred GB of staging. The archive side receives large sequential copies instead of BitTorrent's scattered piece writes, which suits HDD pools. Seeding pieces that span a staging file and an archive file works because libtorrent resolves each file's path separately. **[server test]**
+
 ### Clean up
 Candidates are ranked by lowest score. The cleaner never removes anything that is pinned, followed, `manual`, or above the protected-tier threshold, and never deletes a blob that another kept torrent still references. It prefers de-seeding to deleting, and deleting from staging (when an archive copy exists) to deleting from the archive. A hysteresis band (default 5% of budget) stops add/delete thrashing.
 
@@ -297,7 +307,7 @@ These apply to a common homelab setup: Docker inside a Proxmox LXC container, wi
 
 **NFS into an LXC container.** An unprivileged LXC container cannot mount NFS itself. The usual pattern is to mount the export on the Proxmox host and bind-mount it into the container (`mpN:`), then bind-mount it again into Docker. Unprivileged containers shift UIDs (container 1000 is host 101000 by default), so the NAS export must map that UID, or the container needs a matching ID map. Run Nunatak with a fixed UID and GID and document the mapping.
 
-**Staging placement.** Staging on local SSD on the Docker host is fastest for downloads, but then every migration is a cross-filesystem copy over the network. A 2 TB model at a realistic 500 to 900 MB/s over 10 GbE NFS takes roughly 40 to 70 minutes plus a verify pass. Staging on an SSD pool on the NAS keeps both on the network but may allow a rename if staging and archive are in one dataset. Both work; the budget and reservation rules in §5 cover either. **[server test]**
+**Staging placement.** BitTorrent writes pieces in a scattered order, which HDD pools handle poorly, especially over NFS. Staging on local NVMe or SSD on the Docker host takes those writes, and migration then turns them into sequential copies to the archive. Over 10 GbE NFS, migration (roughly 500 to 900 MB/s) is several times faster than a typical home internet connection, so staging drains faster than it fills. With rolling migration (§6), staging needs room for the files in flight plus some headroom, not for the largest model. A small SSD pool on the NAS is a workable alternative but adds a network hop to every write. **[server test]**
 
 **NFS mount options.** NFS 4.2, `hard` mounts, large `rsize`/`wsize`, and `nconnect` where supported. Soft mounts can turn a network blip into silent write errors. **[server test]**
 
@@ -317,6 +327,6 @@ None of this can be tested in a cloud session or CI:
 
 ## 13. Open questions
 
-1. Staging placement (local SSD or NAS) and whether the LXC container is privileged.
+1. The default staging batch size and headroom for rolling migration.
 2. Whether to support Pirate Face's seeding points and submissions in the first release.
 3. Whether to verify OpenFace attestations at all in the first release, given the encoder-matching work.
