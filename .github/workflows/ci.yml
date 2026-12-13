@@ -96,15 +96,23 @@ jobs:
           echo
           curl -fsS http://127.0.0.1:8080/healthz | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:8080/ | grep -q '<div id="root">'
-          curl -fsS http://127.0.0.1:8080/api/v1/storage | grep -q '"configured":false'
+          # The API needs a login; first start logs a one-time setup code.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/v1/storage)" = 401
+          code="$(docker logs nunatak 2>&1 | grep -o 'setup code with a new password: [A-Z0-9-]*' | awk '{print $NF}')"
+          test -n "$code"
+          curl -fsS -c jar -H 'content-type: application/json' \
+            -d "{\"setup_code\":\"$code\",\"password\":\"ci smoke test password\"}" \
+            http://127.0.0.1:8080/api/v1/auth/setup
+          echo
+          curl -fsS -b jar http://127.0.0.1:8080/api/v1/storage | grep -q '"configured":false'
           docker run --rm --entrypoint /usr/local/bin/nunatak-engine nunatak:ci --version
           for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8080/api/v1/engine | grep -q '"state":"running"'; then break; fi
+            if curl -fsS -b jar http://127.0.0.1:8080/api/v1/engine | grep -q '"state":"running"'; then break; fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:8080/api/v1/engine
+          curl -fsS -b jar http://127.0.0.1:8080/api/v1/engine
           echo
-          curl -fsS http://127.0.0.1:8080/api/v1/engine | grep -q '"state":"running"'
+          curl -fsS -b jar http://127.0.0.1:8080/api/v1/engine | grep -q '"state":"running"'
           test "$(docker inspect -f '{{.Config.User}}' nunatak)" = "65532:65532"
           docker stop nunatak
           test "$(docker inspect -f '{{.State.ExitCode}}' nunatak)" = "0"

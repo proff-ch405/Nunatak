@@ -49,6 +49,10 @@ pub const WEB_DIR_ENV: &str = "NUNATAK_WEB_DIR";
 pub const DATA_DIR_ENV: &str = "NUNATAK_DATA_DIR";
 /// Environment variable holding the path of the config file.
 pub const CONFIG_ENV: &str = "NUNATAK_CONFIG";
+/// Environment variable that marks the session cookie `Secure`. Set it to
+/// `true` when the UI is only reached over HTTPS, for example through a
+/// reverse proxy with TLS.
+pub const COOKIE_SECURE_ENV: &str = "NUNATAK_COOKIE_SECURE";
 
 /// Default bind address: loopback only, so a bare run is not exposed.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
@@ -65,11 +69,13 @@ pub struct Config {
     pub web_dir: PathBuf,
     pub data_dir: PathBuf,
     pub config_file: PathBuf,
+    pub cookie_secure: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidBind { value: String, reason: String },
+    InvalidFlag { name: &'static str, value: String },
     Read { path: PathBuf, reason: String },
     Parse { path: PathBuf, reason: String },
     Storage { path: PathBuf, reason: String },
@@ -80,6 +86,9 @@ impl std::fmt::Display for ConfigError {
         match self {
             ConfigError::InvalidBind { value, reason } => {
                 write!(f, "{BIND_ENV}={value:?} is not a socket address: {reason}")
+            }
+            ConfigError::InvalidFlag { name, value } => {
+                write!(f, "{name}={value:?} is not true or false")
             }
             ConfigError::Read { path, reason } => {
                 write!(f, "cannot read {}: {reason}", path.display())
@@ -125,11 +134,22 @@ impl Config {
         let config_file = lookup(CONFIG_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join(CONFIG_FILE));
+        let cookie_secure = match lookup(COOKIE_SECURE_ENV).as_deref().map(str::trim) {
+            None | Some("") | Some("false") | Some("0") => false,
+            Some("true") | Some("1") => true,
+            Some(other) => {
+                return Err(ConfigError::InvalidFlag {
+                    name: COOKIE_SECURE_ENV,
+                    value: other.to_owned(),
+                });
+            }
+        };
         Ok(Self {
             bind,
             web_dir,
             data_dir,
             config_file,
+            cookie_secure,
         })
     }
 }
