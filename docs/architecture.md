@@ -319,6 +319,8 @@ These apply to a common homelab setup: Docker inside a Proxmox LXC container, wi
 
 **NFS mount options.** NFS 4.2, `hard` mounts, large `rsize`/`wsize`, and `nconnect` where supported. Soft mounts can turn a network blip into silent write errors. **[server test]**
 
+**ZFS archive datasets.** Use `recordsize=1M` for the archive dataset: model files are large and written once, and large records mean fewer partial-record rewrites and less metadata. Model weights barely compress, so `lz4` (which gives up early on incompressible data) costs little. Over NFS, `sync=standard` without a separate log device can cut HDD pool write speed sharply, because each client commit forces a log write to the HDDs. Nunatak verifies every archive copy by reading it back before deleting the staging copy, so `sync=disabled` on the archive dataset is a reasonable trade: a crash loses at most the last few seconds of a copy, which the migration job redoes. **[server test]**
+
 **gluetun in LXC.** gluetun needs `/dev/net/tun` and `NET_ADMIN`. In an LXC container the TUN device must be passed through in the container config. WireGuard needs the module loaded on the Proxmox host kernel.
 
 **Reaching the UI.** The UI and download links are published through gluetun's network namespace and served to the LAN. For access from elsewhere, a tailnet (for example Tailscale on the Docker host) or a reverse proxy is preferred to exposing a port to the internet. If gluetun's firewall blocks replies to the LAN or tailnet, list those ranges in `FIREWALL_OUTBOUND_SUBNETS`. Client downloads go over the LAN or tailnet, not the VPN. **[server test]**
