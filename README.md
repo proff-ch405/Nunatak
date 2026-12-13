@@ -11,7 +11,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 Early development. The daemon serves a health check, a placeholder web page and a JSON API behind an admin login. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits.
 
-A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. There is no planner, migration to archive volumes, HTTP fallback or download UI yet.
+A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. There is no migration to archive volumes, clean-up, HTTP fallback or download UI yet.
 
 ## Planned
 
@@ -148,6 +148,28 @@ posix_disk_io = false       # plain reads and writes instead of memory-mapped fi
 ```
 
 The engine keeps its resume data in `<data dir>/engine`. When it stops it saves resume data, which can take several seconds with many torrents, so give the container time to stop (`stop_grace_period: 60s` in Compose).
+
+The planner decides what to download on its own, best score first, within each download volume's budget. It starts in dry-run mode: it works out a plan every hour and shows it at `/api/v1/plan` (each item's score is broken down by signal), but downloads nothing until `mode = "on"`. `POST /api/v1/plan` plans now. These are the defaults:
+
+```toml
+[planner]
+mode = "dry_run"              # "off", "dry_run" or "on"
+strategy = "balanced"         # "endangered-first", "user-first" or "balanced"
+interval_minutes = 60
+max_active_downloads = 2
+fill_percent = 90             # of each download volume's budget
+min_score = 0.0
+allowed_security = ["safe"]   # OpenFace listings with another security status are skipped
+
+[planner.weights]             # optional: replaces the strategy's weight for a signal
+# tier = 2.0
+# scarcity = 2.0
+# intent = 2.0
+# usage = 1.0
+# size = 1.0
+```
+
+Downloads the planner starts can be removed by the clean-up step later. Downloads you start by hand with `/api/v1/acquire` are kept.
 
 ## License
 

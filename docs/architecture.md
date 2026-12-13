@@ -239,6 +239,8 @@ All long work runs as **jobs** in the database, so it survives restarts and show
 Per provider, on its own interval. Upsert listings, snapshots, blobs and torrents. Never delete local state because a provider dropped an entry; mark the listing stale instead.
 
 ### Plan
+**Built (first cut):** fetch actions only, single pass on a timer (default hourly), `dry_run` by default. It skips held, in-progress, not-ready, stale and size-unknown listings and security statuses outside an allow-list, then fetches best score first while a download slot is free and a download volume has room under its fill limit. Planned fetches do not mark the snapshot `manual`. Migration, de-seed and delete actions come with those steps.
+
 The planner runs after every sync and on a timer. It is a pure function from (catalog, intents, local state, budgets, strategy) to a list of desired actions: fetch, select files, seed, migrate, de-seed, delete. In dry-run mode the list is shown and logged, not executed. The audit log records every executed action and its reason.
 
 ### Acquire
@@ -303,6 +305,7 @@ score = w_tier    * tier_weight(tier)                  # Tier 0 highest; unsigne
 
 - About 94% of OpenFace is "endangered", so the label separates little. `scarcity` uses the actual seeder count (for example `1 / (1 + seeders)`), and the slice minimum where slices exist.
 - Bytes already held cost nothing to keep, which stops the planner from swapping large held models for small new ones.
+- **Built:** every term is scaled to 0..1 before weighting. Tier 0/1/2 → 1.0/0.6/0.3. Intent pin/follow/manual → 1.0/0.7/0.5. Size cost grows with the logarithm of bytes to fetch (1 GB ≈ 0.1, 1 TB ≈ 1.0). Usage is not measured yet and scores 0.
 - **Strategies** are named weight presets: `endangered-first`, `user-first`, `balanced`. Weights are editable in settings and shown next to each item's score in the UI, so a user can see why something was kept or dropped.
 
 ## 8. Local API

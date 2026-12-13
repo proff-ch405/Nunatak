@@ -89,8 +89,23 @@ pub struct Progress {
     pub files_unverified: u64,
 }
 
+/// Who asked for a download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// The admin, by hand. The snapshot is marked `manual`, so clean-up
+    /// keeps it.
+    Manual,
+    /// The planner, for its score. Clean-up may remove it later.
+    Planner,
+}
+
 /// Queues a download of a catalog listing's torrent.
-pub async fn create(state: &AppState, req: &AcquireRequest) -> Result<Job, AcquireError> {
+pub async fn create(
+    state: &AppState,
+    req: &AcquireRequest,
+    origin: Origin,
+) -> Result<Job, AcquireError> {
     let row = sqlx::query(
         "SELECT l.ready, l.snapshot_id, t.id
          FROM listing l
@@ -125,6 +140,7 @@ pub async fn create(state: &AppState, req: &AcquireRequest) -> Result<Job, Acqui
     let target = serde_json::json!({
         "provider": req.provider,
         "external_id": req.external_id,
+        "origin": origin,
     });
     let mut tx = state.pool.begin().await?;
     let inserted = sqlx::query(
@@ -142,7 +158,9 @@ pub async fn create(state: &AppState, req: &AcquireRequest) -> Result<Job, Acqui
         }
         Err(e) => return Err(e.into()),
     };
-    if let Some(snapshot_id) = snapshot_id {
+    if let Some(snapshot_id) = snapshot_id
+        && origin == Origin::Manual
+    {
         // The admin asked for it by hand, so clean-up must keep it.
         sqlx::query(
             "INSERT INTO intent (snapshot_id, kind) VALUES (?1, 'manual')
