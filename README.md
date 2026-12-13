@@ -9,7 +9,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 ## Status
 
-Early development. The repository holds a skeleton: a daemon that serves a health check and a placeholder web page, a Docker image, and CI. It does not download, seed or archive anything yet.
+Early development. The daemon serves a health check, a placeholder web page and a storage report: it reads the configured storage volumes, checks each one, and records budgets, usage and space reservations in its database. It does not download, seed or archive anything yet.
 
 ## Planned
 
@@ -19,7 +19,7 @@ Early development. The repository holds a skeleton: a daemon that serves a healt
 - Fast download storage, with verified migration to bulk archive storage, local or networked
 - Optional VPN routing through gluetun
 
-See [SPEC.md](SPEC.md) for the full specification and [branding/](branding/README.md) for the brand kit.
+See [SPEC.md](SPEC.md) for the full specification, [docs/architecture.md](docs/architecture.md) for the design, and [branding/](branding/README.md) for the brand kit.
 
 ## Development
 
@@ -50,7 +50,7 @@ Run the daemon from the repository root. It serves the built UI from `web/dist` 
 cargo run -p nunatakd
 ```
 
-For UI work, run the Vite dev server alongside the daemon. It proxies `/healthz` to the daemon:
+For UI work, run the Vite dev server alongside the daemon. It proxies `/healthz` and `/api` to the daemon:
 
 ```bash
 cd web && npm run dev
@@ -63,15 +63,37 @@ docker build --platform linux/amd64 -t nunatak:dev .
 docker run --rm -p 8080:8080 nunatak:dev
 ```
 
-Then open http://localhost:8080. The health check is at http://localhost:8080/healthz.
+Then open http://localhost:8080. The health check is at http://localhost:8080/healthz and the storage report at http://localhost:8080/api/v1/storage.
 
-Configuration is read from environment variables for now:
+## Configuration
+
+Process settings are environment variables:
 
 | Variable | Default | Image default | Meaning |
 |---|---|---|---|
 | `NUNATAK_BIND` | `127.0.0.1:8080` | `0.0.0.0:8080` | Address the HTTP server listens on |
 | `NUNATAK_WEB_DIR` | `web/dist` | `/usr/share/nunatak/web` | Directory of the built web UI |
+| `NUNATAK_DATA_DIR` | `data` | `/var/lib/nunatak` | Database and default config file. Use local storage, not a network share |
+| `NUNATAK_CONFIG` | `<data dir>/nunatak.toml` | same | Config file |
 | `RUST_LOG` | `info` | `info` | Log filter, in `tracing-subscriber` syntax |
+
+Storage volumes go in the config file. Each volume is a folder with a budget and one or both roles: `download` (new data lands here) and `archive` (verified data is kept and seeded from here). One volume with both roles is the simplest setup. Budgets take a number of bytes or a size with a unit (`GB`, `TB`, `GiB`, `TiB`).
+
+```toml
+[[volume]]
+name = "fast"
+path = "/data/fast"
+roles = ["download"]
+budget = "800 GB"
+
+[[volume]]
+name = "bulk"
+path = "/data/bulk"
+roles = ["archive"]
+budget = "40 TB"
+```
+
+Nunatak creates and uses only a `nunatak/` folder inside each volume's path. At start-up it checks that each folder is writable and whether files can be hardlinked and renamed between volumes, which decides whether data can move without copying. An unmounted path is reported, never created. See [docs/deployment.md](docs/deployment.md) for advice on mounts and network storage.
 
 ## License
 

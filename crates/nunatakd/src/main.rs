@@ -1,7 +1,8 @@
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use nunatakd::{VERSION, config::Config, router};
+use nunatakd::config::{self, Config};
+use nunatakd::{AppState, VERSION, db, refresh_storage, router};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -33,6 +34,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    std::fs::create_dir_all(&config.data_dir)
+        .map_err(|e| format!("cannot create {}: {e}", config.data_dir.display()))?;
+    let pool = db::open(&config.data_dir.join(db::DB_FILE)).await?;
+
+    let volumes = config::load_volumes(&config.config_file)?;
+    nunatakd::storage::ledger::sync_volumes(&pool, &volumes).await?;
+    if volumes.is_empty() {
+        tracing::warn!(
+            config_file = %config.config_file.display(),
+            "no storage volumes are configured"
+        );
+    }
+    let state = AppState::new(pool, volumes);
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            if let Err(e) = refresh_storage(&state).await {
+                tracing::error!("storage check failed: {e}");
+            }
+        }
+    });
+
     let listener = TcpListener::bind(config.bind)
         .await
         .map_err(|e| format!("cannot bind {}: {e}", config.bind))?;
@@ -40,13 +63,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         version = VERSION,
         addr = %listener.local_addr()?,
         web_dir = %config.web_dir.display(),
+        data_dir = %config.data_dir.display(),
         "nunatakd listening"
     );
 
-    axum::serve(listener, router(&config.web_dir))
+    axum::serve(listener, router(&config.web_dir, state.clone()))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    state.pool.close().await;
     tracing::info!("nunatakd stopped");
     Ok(())
 }

@@ -25,7 +25,8 @@ COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p nunatakd \
-    && install -D target/release/nunatakd /out/nunatakd
+    && install -D target/release/nunatakd /out/nunatakd \
+    && install -d -o 65532 -g 65532 /out/data
 
 # --- Runtime ----------------------------------------------------------------
 FROM ${RUNTIME_IMAGE}
@@ -36,9 +37,12 @@ LABEL org.opencontainers.image.title="Nunatak" \
 
 COPY --from=daemon /out/nunatakd /usr/local/bin/nunatakd
 COPY --from=web /src/web/dist /usr/share/nunatak/web
+# Database and config. Mount a local volume here, not a network share.
+COPY --from=daemon --chown=65532:65532 /out/data /var/lib/nunatak
 
 ENV NUNATAK_BIND=0.0.0.0:8080 \
     NUNATAK_WEB_DIR=/usr/share/nunatak/web \
+    NUNATAK_DATA_DIR=/var/lib/nunatak \
     RUST_LOG=info
 
 # The distroless "nonroot" user (65532), named numerically so that

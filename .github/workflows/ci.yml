@@ -92,6 +92,7 @@ jobs:
           echo
           curl -fsS http://127.0.0.1:8080/healthz | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:8080/ | grep -q '<div id="root">'
+          curl -fsS http://127.0.0.1:8080/api/v1/storage | grep -q '"configured":false'
           test "$(docker inspect -f '{{.Config.User}}' nunatak)" = "65532:65532"
           docker stop nunatak
           test "$(docker inspect -f '{{.State.ExitCode}}' nunatak)" = "0"

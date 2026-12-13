@@ -57,7 +57,8 @@ listing         (id, provider_id, snapshot_id, external_id,   -- one provider's 
 torrent         (id, listing_id, infohash_v1, infohash_v2, name, piece_length,
                  metainfo BLOB, magnet, webseeds_json)
 torrent_file    (torrent_id, file_index, path, blob_id)       -- engine path → blob
-volume          (id, name, path, roles {download, archive}, fs_id, budget_bytes, measured_write_bps, measured_read_bps)
+volume          (id, name, path, role_download, role_archive, budget_bytes, active,
+                 used_bytes, used_scanned_at, write_bps, read_bps)
 replica         (id, blob_id, volume_id, rel_path, state, verified_at, inode)
 placement       (torrent_id, volume_id, save_path, engine_state, selected_files_json)
 intent          (snapshot_id, kind {follow|pin|manual|tier}, file_filter, priority, created_at)
@@ -69,7 +70,8 @@ download_token  (id, hash, scope_json, expires_at, created_at, revoked_at)
 
 Notes:
 - `replica.state` is one of `pending`, `writing`, `present`, `verified`, `corrupt`, `deleting`. Only `verified` replicas can be seeded or served.
-- `volume.fs_id` and the measured throughputs come from probes and real transfers (§5), never from the user describing their hardware.
+- The schema is in `crates/nunatakd/migrations/`. Volume rows are kept (inactive) when a volume leaves the config, because replicas and history refer to them.
+- Filesystem relations come from probes at start-up and are held in memory; throughputs come from real transfers (§5). Neither comes from the user describing their hardware.
 - `listing.raw_json` keeps the provider's record as received, so a schema change upstream does not lose data.
 
 ## 3. Provider adapters
@@ -189,6 +191,8 @@ Supported shapes, all with the same code:
 | Single disk or share | one volume with both roles | No migration. Simplest setup. |
 | Fast download tier + bulk archive | one download, one archive | The spec's staging → archive workflow (§6). |
 | Several archive pools | one download, several archives | Placement picks an archive by free budget, then by the user's per-volume preference. |
+
+Volumes are listed in the config file (`nunatak.toml`; see the README). Nunatak creates and uses only a `nunatak/` folder inside each path, and never creates a missing path, so an unmounted share is reported instead of being filled on the wrong disk.
 
 Nunatak never asks what the hardware is (SSD, HDD, NAS, NFS, ZFS). It works it out:
 
