@@ -10,11 +10,11 @@ Self-hosted archive manager for open-weight models and datasets: a Rust daemon p
 - The deployment target is Linux in Docker.
 - This repository is public. Never commit credentials, hostnames, IP addresses, NFS paths or VPN details from a real deployment.
 
-## Working assumptions
+## Design decisions
 
-Proposed, not yet confirmed by the maintainer. Design so they can change, and flag anything that depends heavily on one.
+Items 1 to 5 are confirmed by the maintainer. Design so they can change, and flag anything that depends heavily on one.
 
-1. **Torrent engine:** qBittorrent as an external engine behind a Rust trait. OpenFace uses hybrid v1+v2 torrents with WebSeeds. As of December 2026, `librqbit` does not list BEP 52 or BEP 19 support; pull requests for both are open.
+1. **Torrent engine:** libtorrent 2.x embedded in a helper process (`nunatak-engine`) behind a Rust trait, with Nunatak's own UI as the only UI. A pure-Rust engine may replace it later. OpenFace uses hybrid v1+v2 torrents with WebSeeds. As of December 2026, `librqbit` does not list BEP 52 or BEP 19 support; pull requests for both are open.
 2. **Budgets:** separate hard limits for staging and archive, with space reserved before a migration. A cross-filesystem move needs room for both copies until verification finishes.
 3. **Zero-copy:** guaranteed only within one filesystem. Hardlinks cannot span staging and archive.
 4. **Users:** one admin, plus expiring download tokens.
@@ -29,7 +29,7 @@ Proposed, not yet confirmed by the maintainer. Design so they can change, and fl
 - About 94% of the catalog is endangered, so that label alone is a weak ranking signal. Use seeder count and tier too.
 
 **Pirate Face** (https://pirateface.co/skill.md)
-- `robots.txt` disallows `/api` for crawlers, but Pirate Face's own CLI and agents, and third-party tools such as Flotilla, use the API. Poll slowly, cache, and back off.
+- `robots.txt` disallows `/api` for crawlers, but `skill.md` and `heartbeat.md` document the API for agents and tools. Follow its cadence (the RSS feed every 6 hours), cache, and back off.
 - The full catalog is published as a torrent, `pirateface/magnet-index` (weekly shards of magnets). Use it instead of crawling.
 - Its WebSeeds redirect to Hugging Face links that expire after an hour; fetch from Hugging Face directly instead.
 - Downloads need no account. Submitting, and seeding through its `pf` tool, need a key, so those features must be optional.

@@ -2,7 +2,7 @@
 
 Status: draft for review. Nothing here is implemented yet. `SPEC.md` sets the scope; this document proposes how to meet it.
 
-Facts about OpenFace below were read from its public repository (`openface-ai/openface`, December 2026). Facts about qBittorrent come from its Web API and from libtorrent behaviour; they are marked **[server test]** where they must be confirmed on the Linux server before we rely on them.
+Facts about OpenFace below were read from its public repository (`openface-ai/openface`, December 2026). Facts about libtorrent come from its documentation and from other projects that use it; they are marked **[server test]** where they must be confirmed on the Linux server before we rely on them.
 
 ## 1. Shape of the system
 
@@ -12,9 +12,9 @@ Facts about OpenFace below were read from its public repository (`openface-ai/op
 ┌─────────────────────────┴──────────────────────────────────────┐
 │ network namespace shared with gluetun (when the VPN is on)     │
 │                                                                 │
-│  nunatakd (Rust)                       qBittorrent (engine)     │
+│  nunatakd (Rust)                       nunatak-engine (child)   │
 │   ├ axum HTTP API + static web UI       ├ libtorrent 2.x        │
-│   ├ scheduler / job runner   ── Web API ─┤ v1+v2 hybrid, WebSeeds│
+│   ├ scheduler / job runner ─ Unix socket ┤ v1+v2 hybrid, WebSeeds│
 │   ├ provider adapters                    └ data on staging/archive│
 │   ├ planner (scoring, budgets)                                   │
 │   ├ verifier, migrator, cleaner                                  │
@@ -24,7 +24,8 @@ Facts about OpenFace below were read from its public repository (`openface-ai/op
    staging mount (fast)                    archive mount (bulk)
 ```
 
-- **nunatakd** owns all decisions and all state. qBittorrent is treated as a stateless worker that can be wiped and rebuilt from Nunatak's database.
+- **nunatakd** owns all decisions and all state. **nunatak-engine** is a small helper process in the same container that embeds libtorrent. nunatakd starts and supervises it, and can rebuild its torrent list from the database at any time. A libtorrent crash restarts the helper, not the daemon or the UI.
+- There is one web UI, Nunatak's. The engine has no UI and no network-facing control port.
 - **SQLite lives on a local Docker volume.** SQLite file locking is not reliable over NFS. The database holds metadata only, so it stays small (well under 1 GB at the target scale).
 - The web UI is a static build served by nunatakd. One process, one port.
 - Both containers join gluetun's network namespace when the VPN is enabled (`network_mode: service:gluetun`). Nunatak reads gluetun's control server for status and the forwarded port, and pushes the port to the torrent engine.
@@ -118,22 +119,22 @@ pub trait Provider: Send + Sync {
 
 ### Pirate Face
 
-Corrected after reading Flotilla (`nickmontag/flotilla-face`), an independent seeding tool that uses Pirate Face's API the way Pirate Face's own CLI and seeding agents do. Pirate Face's `robots.txt` disallows `/api` for crawlers, but the API is in active use by clients, so a polite client is reasonable. Endpoints Flotilla uses:
+Pirate Face documents its API for agents and tools in `https://pirateface.co/skill.md`, `heartbeat.md` and the community-seeding skill, and third-party tools such as Flotilla (`nickmontag/flotilla-face`) use it. Its `robots.txt` disallows `/api` for crawlers; a client that follows the documented cadence is within what Pirate Face asks of its own agents. Endpoints:
 
-- `GET /api/feeds/new-torrents.xml`: RSS of new torrents that need seeders (repo, infohash, size, seeders). The machine-readable list Pirate Face's own agents follow.
-- `GET /api/torrents?repo=&quant=`: the listing for one repo. `GET /api/torrents/{infohash_v1}.torrent` and `GET /api/torrents/{infohash_v1}` (status, `supersededBy` for repacks).
+- `GET /api/feeds/new-torrents.xml`: RSS of the 50 newest torrents with a web seed and at most one seeder (`?max_seeders=N` to change). Pirate Face's heartbeat reads it **every 6 hours**; Nunatak uses the same interval by default.
+- `GET /api/torrents?repo=&quant=`: the listing for one repo, including terms links for licences that need acceptance. `GET /api/torrents/{infohash_v1}.torrent`, and `GET /api/torrents/{infohash_v1}` for status and `supersededBy` when Pirate Face replaces a torrent.
 - `GET /api/files/{pieces_root}`: per-file swarm by BEP 52 pieces root, with a per-file `.torrent`.
-- `GET /api/licenses`: licences, with an `acceptFirst` flag for those needing acceptance.
+- `GET /api/licenses`: allowed licences. Those with `acceptFirst` withhold the magnet until the user accepts; the magnet is then fetched with `&accept_terms=<license>` and the account key, and Pirate Face records the acceptance. Only the user can do this, from the UI.
 - `POST /api/rescue` with `{"repoId"}`: asks Pirate Face to build a torrent for a model it lacks. No account.
-- `GET /api/trackers` with a Bearer key: the account's own seeding tracker. Optional.
+- `GET /api/trackers` with the key: the account's own seeding tracker, which is how seeding earns points. Optional.
 
-**Bulk catalog.** Pirate Face publishes every model's magnet as a torrent of its own, `pirateface/magnet-index` (about 10 MB, rebuilt weekly): dated shards of magnets, one per line, plus removal lists of v1 infohashes. Reading it needs no API calls, and seeding it keeps the catalog alive when the site is down. This is the adapter's catalog source; the API is used per item.
+**Bulk catalog.** Pirate Face publishes every model's magnet as a torrent of its own, `pirateface/magnet-index` (about 10 MB, rebuilt weekly): dated shards of magnets, one per line, plus removal lists of v1 infohashes. It is the adapter's catalog source, and seeding it keeps the catalog alive when the site is down.
 
-**WebSeeds.** Pirate Face's WebSeeds redirect to Hugging Face URLs that expire after an hour, and libtorrent does not re-request a redirected WebSeed, so large files stall. Nunatak should not rely on those WebSeeds and should fetch from Hugging Face directly over HTTPS instead (§6).
+**DHT pointers.** `pf keep` publishes a BEP 44 mutable item on the DHT, keyed by a value derived from the repo ID, pointing at up to four torrents. Anyone can write it, so it is for finding a torrent, not proof of origin. A later Nunatak release could resolve and refresh these pointers for models it holds.
 
-Rules for the adapter: slow polling with backoff, a descriptive generic user agent, a local `.torrent` cache, and treating a listing as gone only after several consecutive refreshes say so. Licences flagged `acceptFirst` surface as `NeedsUserAction`. Submit and seed reporting need a key and stay optional.
+**WebSeeds.** Pirate Face's WebSeeds redirect to Hugging Face links that expire after an hour, and libtorrent does not re-request a redirected WebSeed, so large files stall (reported by Flotilla). Nunatak fetches from Hugging Face directly over HTTPS instead (§6).
 
-Pirate Face could not be reached from the cloud session used to write this, so these endpoints are from Flotilla's code, not Pirate Face's own documentation.
+Adapter rules: the documented cadence with backoff, a generic user agent, a local `.torrent` cache, and treating a listing as gone only after several consecutive refreshes say so. The key (for seeding points, submitting and terms acceptance) is optional and never sent anywhere but Pirate Face.
 
 ## 4. Torrent engine
 
@@ -152,15 +153,20 @@ pub trait TorrentEngine: Send + Sync {
 }
 ```
 
-Implementation one is qBittorrent's Web API (v2). Implementation two is an in-memory fake for tests. A `librqbit` implementation can follow once it supports BEP 52 and BEP 19.
+Implementation one is **libtorrent 2.x**, embedded in `nunatak-engine`:
+
+- A thin Rust wrapper over libtorrent's C++ API (via `cxx`), covering only what Nunatak uses: session settings, add/remove, file priorities, pause/resume, recheck, resume data, listen interfaces and the alert queue. libtorrent is linked from the distribution package in the Docker image.
+- nunatakd and the helper talk over a Unix socket with a small message protocol. Engine state reaches nunatakd as pushed events from libtorrent's alerts, not by polling.
+- Resume data is written by the helper to the local state volume, so a restart does not recheck 1000 torrents.
+- Implementation two is an in-memory fake for tests. The trait is kept so that a pure-Rust engine (for example `librqbit` once it supports BEP 52 and BEP 19, or our own) can replace libtorrent later without touching the rest of the daemon.
 
 Points to confirm **[server test]**:
-- **Incremental sync at 1000 torrents.** Use `/api/v2/sync/maindata` with the `rid` cursor so each poll returns only changes. Measure CPU and response size at 1000 seeding torrents.
-- **Disk I/O mode over NFS.** libtorrent 2.x defaults to memory-mapped I/O. qBittorrent exposes a "POSIX-compliant" disk I/O option, which is expected to behave better on NFS. Compare both for memory use and throughput.
-- **Adding already-verified data.** Add with `skip_checking=true` only after Nunatak has verified every file itself; otherwise let the engine recheck.
-- **Relocation after migration.** Plan: stop the torrent, let Nunatak copy and verify (§6), then remove it from the engine without deleting data and re-add it at the new path with `skip_checking=true`. This avoids qBittorrent's own `setLocation` move, whose behaviour with an already-populated destination needs testing before we use it.
-- **Queueing.** Disable or raise qBittorrent's active-torrent limits so Nunatak, not the engine, decides which torrents are active. Nunatak applies upload caps and an "active seeding set" itself.
-- **Hybrid torrents and pad files.** libtorrent 2.x handles BEP 47 pad files without writing them to disk. Confirm that a canonical-packed snapshot laid out by Nunatak passes an engine recheck.
+- **Scale.** 1000 seeding torrents in one session: memory, CPU, alert volume, tracker and DHT announce load. Nunatak decides the active set; libtorrent's own queueing limits are raised so they do not interfere.
+- **Disk I/O over NFS.** libtorrent 2.x defaults to memory-mapped I/O. It also offers a POSIX disk I/O backend, which is expected to behave better on NFS. Compare both for memory use and throughput.
+- **Adding already-verified data.** Add with resume data or the "seed mode" flag only after Nunatak has verified every file itself; otherwise let the engine recheck.
+- **Relocation after migration.** After Nunatak copies and verifies (§6), point the torrent at the new path with `move_storage` in "reset save path" mode, so libtorrent does not move files itself. Confirm it resumes seeding without a recheck.
+- **Hybrid torrents and pad files.** libtorrent 2.x handles BEP 47 pad files without writing them to disk. Confirm that a canonical-packed snapshot laid out by Nunatak passes a recheck.
+- **WebSeeds that redirect to expiring links** stall in libtorrent (§3, Pirate Face). Nunatak removes such WebSeeds and fetches those files over HTTPS itself.
 
 ## 5. Storage, zero-copy and budgets
 
@@ -286,7 +292,7 @@ nunatak engine rebuild        # re-register every torrent from the database
 ## 11. Needs testing on the server
 
 None of this can be tested in a cloud session or CI:
-- qBittorrent at 1000 seeding torrents: sync cost, memory, announce load.
+- libtorrent at 1000 seeding torrents: memory, CPU, announce load, alert volume.
 - libtorrent disk I/O mode over NFS, mmap versus POSIX.
 - Hardlink and rename behaviour on the real NFS exports, and whether staging and archive are one filesystem.
 - Multi-TB migration throughput, resume after interruption, and verify time.
@@ -296,6 +302,6 @@ None of this can be tested in a cloud session or CI:
 ## 12. Open questions
 
 1. VM details: CPU architecture, NFS version, whether staging is local or NFS, VPN provider and port forwarding.
-2. Pirate Face: confirm the endpoints above against its own documentation when it can be reached.
+2. Whether to support Pirate Face's seeding points and submissions in the first release.
 3. Whether to verify OpenFace attestations at all in the first release, given the encoder-matching work.
 4. Whether `SPEC.md` should stay public.
