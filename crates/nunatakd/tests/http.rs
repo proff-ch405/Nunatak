@@ -41,9 +41,27 @@ async fn app(web: &std::path::Path, volumes: Vec<nunatakd::storage::VolumeSpec>)
     nunatakd::storage::ledger::sync_volumes(&pool, &volumes)
         .await
         .unwrap();
-    let state = nunatakd::AppState::new(pool, volumes);
+    let state = nunatakd::AppState::new(pool.clone(), volumes);
     nunatakd::refresh_storage(&state).await.unwrap();
-    nunatakd::router(web, state)
+    logged_in(nunatakd::router(web, state), &pool).await
+}
+
+/// Logs the router in: every request carries a fresh admin session cookie.
+async fn logged_in(app: axum::Router, pool: &sqlx::SqlitePool) -> axum::Router {
+    let session = nunatakd::auth::create_session(pool).await.unwrap();
+    let cookie: axum::http::HeaderValue =
+        format!("{}={}", nunatakd::auth::SESSION_COOKIE, session.token)
+            .parse()
+            .unwrap();
+    app.layer(axum::middleware::map_request(
+        move |mut req: axum::http::Request<axum::body::Body>| {
+            let cookie = cookie.clone();
+            async move {
+                req.headers_mut().insert(axum::http::header::COOKIE, cookie);
+                req
+            }
+        },
+    ))
 }
 
 async fn get(app: axum::Router, uri: &str) -> (StatusCode, Option<String>, Vec<u8>) {

@@ -307,6 +307,8 @@ score = w_tier    * tier_weight(tier)                  # Tier 0 highest; unsigne
 
 JSON over HTTP under `/api/v1`, served by axum. The admin is authenticated by a session cookie; every state-changing request needs CSRF protection.
 
+- **Built:** `/auth/status`, `/auth/setup`, `/auth/login`, `/auth/logout`, `/auth/password`. The first password is set with a one-time code that the daemon logs at start-up, so only someone who can read its logs can claim the account. Passwords are hashed with Argon2id. Sessions last 30 days; only a SHA-256 of the token is stored. The cookie is HttpOnly and SameSite=Strict, and `Secure` when `NUNATAK_COOKIE_SECURE=true`. State-changing requests must echo the session's CSRF token in `X-CSRF-Token`. After five wrong passwords or setup codes, each further attempt waits longer, up to five minutes. Changing the password ends every other session.
+
 - `GET /catalog`, `GET /snapshots/{id}`, `GET /snapshots/{id}/tree?path=` (paged, for trees with many files)
 - `POST /snapshots` (manual add: HF repo, magnet, torrent upload, local path or SHA-256)
 - `PUT /snapshots/{id}/intent` (follow, pin, priority, file filter)

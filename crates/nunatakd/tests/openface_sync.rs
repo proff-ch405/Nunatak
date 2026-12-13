@@ -67,7 +67,20 @@ async fn full_sync_then_not_modified() {
     // The API shows the provider and its listings.
     let state = nunatakd::AppState::new(pool.clone(), vec![]);
     let web = tempfile::tempdir().unwrap();
-    let app = nunatakd::router(web.path(), state);
+    let session = nunatakd::auth::create_session(&pool).await.unwrap();
+    let cookie: axum::http::HeaderValue =
+        format!("{}={}", nunatakd::auth::SESSION_COOKIE, session.token)
+            .parse()
+            .unwrap();
+    let app = nunatakd::router(web.path(), state).layer(axum::middleware::map_request(
+        move |mut req: Request<Body>| {
+            let cookie = cookie.clone();
+            async move {
+                req.headers_mut().insert(axum::http::header::COOKIE, cookie);
+                req
+            }
+        },
+    ));
 
     let providers = get_json(app.clone(), "/api/v1/providers").await;
     assert_eq!(providers[0]["name"], "openface");

@@ -40,4 +40,5 @@ Optional advice for common setups. Nunatak does not require any of these; it pro
 ## Reaching the UI from elsewhere
 
 - Prefer a private network (a tailnet or other VPN into your LAN) or a reverse proxy with TLS to exposing a port to the internet.
+- Behind a reverse proxy with TLS, set `NUNATAK_COOKIE_SECURE=true` so the login cookie is only sent over HTTPS.
 - Download links are capability URLs. Anyone with a link can download until it expires, so share them only over channels you trust.

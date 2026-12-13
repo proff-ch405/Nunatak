@@ -69,6 +69,16 @@ docker run --rm -p 8080:8080 -p 6881:6881/tcp -p 6881:6881/udp nunatak:dev
 
 Then open http://localhost:8080. The health check is at http://localhost:8080/healthz. The API has `/api/v1/storage`, `/api/v1/providers`, `/api/v1/engine` and `/api/v1/catalog` (filters: `q`, `repo_type`, `tier`, `health`, `include_stale`, `limit`, `offset`).
 
+## Logging in
+
+Nunatak has one admin account. On first start there is no password: the daemon logs a one-time setup code, for example with `docker logs nunatak`:
+
+```
+no admin password is set; open the web UI and enter this setup code with a new password: ABCD-EFGH-JKLM-NPQR-STUV
+```
+
+Enter it with a password of at least 12 characters. A new code is made at each start until a password is set. Everything under `/api/v1` except `/api/v1/auth/*` then needs the login cookie, and requests that change something also need the `X-CSRF-Token` header returned by `/api/v1/auth/login`. Repeated wrong passwords make further attempts wait. To reset a forgotten password, stop Nunatak, delete the `admin` row from the database (`sqlite3 nunatak.db 'DELETE FROM admin'`) and start it again for a new setup code.
+
 ## Configuration
 
 Process settings are environment variables:
@@ -79,6 +89,7 @@ Process settings are environment variables:
 | `NUNATAK_WEB_DIR` | `web/dist` | `/usr/share/nunatak/web` | Directory of the built web UI |
 | `NUNATAK_DATA_DIR` | `data` | `/var/lib/nunatak` | Database and default config file. Use local storage, not a network share |
 | `NUNATAK_CONFIG` | `<data dir>/nunatak.toml` | same | Config file |
+| `NUNATAK_COOKIE_SECURE` | `false` | `false` | Set to `true` when the UI is only reached over HTTPS, so the login cookie is never sent in the clear |
 | `RUST_LOG` | `info` | `info` | Log filter, in `tracing-subscriber` syntax |
 
 Storage volumes go in the config file. Each volume is a folder with a budget and one or both roles: `download` (new data lands here) and `archive` (verified data is kept and seeded from here). One volume with both roles is the simplest setup. Budgets take a number of bytes or a size with a unit (`GB`, `TB`, `GiB`, `TiB`).

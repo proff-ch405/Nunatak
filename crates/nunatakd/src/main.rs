@@ -47,7 +47,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "no storage volumes are configured"
         );
     }
-    let mut state = AppState::new(pool, volumes);
+    let mut state =
+        AppState::new(pool, volumes).with_auth(nunatakd::auth::Auth::new(config.cookie_secure));
+    if let Some(code) = state.auth.prepare(&state.pool).await? {
+        tracing::warn!(
+            "no admin password is set; open the web UI and enter this setup code with a new password: {code}"
+        );
+    }
     let engine = if file.engine.enabled {
         let supervisor =
             nunatakd::engine::start(file.engine.clone(), config.data_dir.join("engine"));

@@ -1,5 +1,6 @@
 //! Nunatak daemon library: configuration, database, storage and the HTTP router.
 
+pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod db;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, middleware, routing::get};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::sync::{RwLock, watch};
@@ -34,6 +35,7 @@ pub struct AppState {
     pub volumes: Arc<Vec<VolumeSpec>>,
     pub probe: Arc<RwLock<Option<ProbeReport>>>,
     pub engine: watch::Receiver<engine::Status>,
+    pub auth: Arc<auth::Auth>,
 }
 
 impl AppState {
@@ -43,7 +45,14 @@ impl AppState {
             volumes: Arc::new(volumes),
             probe: Arc::new(RwLock::new(None)),
             engine: watch::channel(engine::Status::new(engine::State::Disabled)).1,
+            auth: Arc::new(auth::Auth::new(false)),
         }
+    }
+
+    /// Uses `auth` for logins, for example one with secure cookies.
+    pub fn with_auth(mut self, auth: auth::Auth) -> Self {
+        self.auth = Arc::new(auth);
+        self
     }
 
     /// Reports the engine's status from `status`.
@@ -200,11 +209,17 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
     let index = web_dir.join("index.html");
     let static_files = ServeDir::new(web_dir).fallback(ServeFile::new(index));
 
+    // Everything here needs the admin's session; `/auth` checks its own.
     let api = Router::new()
         .route("/storage", get(get_storage))
         .route("/providers", get(get_providers))
         .route("/catalog", get(get_catalog))
-        .route("/engine", get(get_engine));
+        .route("/engine", get(get_engine))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_admin,
+        ))
+        .nest("/auth", auth::routes());
 
     Router::new()
         .route("/healthz", get(healthz))
