@@ -242,6 +242,8 @@ Per provider, on its own interval. Upsert listings, snapshots, blobs and torrent
 The planner runs after every sync and on a timer. It is a pure function from (catalog, intents, local state, budgets, strategy) to a list of desired actions: fetch, select files, seed, migrate, de-seed, delete. In dry-run mode the list is shown and logged, not executed. The audit log records every executed action and its reason.
 
 ### Acquire
+**Built (first cut):** a manual acquire of one catalog listing by BitTorrent. The job reserves the listing's size on the download volume with the most room, adds the torrent to the engine, waits for it to complete, hashes every file against the provider's SHA-256, then releases the reservation and leaves the torrent seeding. Files with no published hash are counted as unverified (the engine has still checked their pieces). A torrent larger than its listing, a full budget or a hash mismatch fails the job, and a failed or cancelled job removes the torrent and its files. When the engine (re)starts, seeding torrents it lost are added back in seed mode and torrents Nunatak does not hold are removed. Not built yet: hardlinks from local replicas, HTTP sources, and hashing while data streams in (files are read once after download).
+
 1. Reserve space on a download volume.
 2. Pick sources in order: local replica (hardlink) → P2P with WebSeeds → plain HTTPS (Hugging Face or provider URLs). Fall back on stall or failure, with per-host rate limits.
 3. HTTP downloads use ranged, resumable requests into `incoming/`, then are moved into the torrent layout with a same-filesystem rename.

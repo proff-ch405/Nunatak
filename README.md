@@ -9,7 +9,9 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 ## Status
 
-Early development. The daemon serves a health check, a placeholder web page and a read-only JSON API. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits; nothing adds torrents to it yet. It does not download, seed or archive anything yet.
+Early development. The daemon serves a health check, a placeholder web page and a JSON API behind an admin login. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits.
+
+A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. There is no planner, migration to archive volumes, HTTP fallback or download UI yet.
 
 ## Planned
 
@@ -68,6 +70,8 @@ docker run --rm -p 8080:8080 -p 6881:6881/tcp -p 6881:6881/udp nunatak:dev
 ```
 
 Then open http://localhost:8080. The health check is at http://localhost:8080/healthz. The API has `/api/v1/storage`, `/api/v1/providers`, `/api/v1/engine` and `/api/v1/catalog` (filters: `q`, `repo_type`, `tier`, `health`, `include_stale`, `limit`, `offset`).
+
+To download a listing, send `POST /api/v1/acquire` with `{"provider": "...", "external_id": "..."}` as the catalog shows them. That creates a job; follow it at `/api/v1/jobs/{id}`, and cancel or retry it with `POST /api/v1/jobs/{id}/cancel` or `/retry`. `/api/v1/jobs` lists jobs (filter: `state`) and `/api/v1/torrents` lists what Nunatak holds, with live figures from the engine. A job that fails or is cancelled removes its partial download.
 
 ## Logging in
 

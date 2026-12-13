@@ -210,7 +210,7 @@ impl EngineProcess {
 
     /// Asks the engine to save its state and exit, and kills it if it has
     /// not exited within `timeout`.
-    pub async fn shutdown(self, timeout: Duration) -> std::io::Result<ExitStatus> {
+    pub async fn shutdown(&self, timeout: Duration) -> std::io::Result<ExitStatus> {
         let asked = self.request_with_timeout(Command::Shutdown, timeout).await;
         if let Err(e) = &asked
             && !matches!(e, ClientError::Exited)

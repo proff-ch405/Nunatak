@@ -1,14 +1,17 @@
 //! Runs the `nunatak-engine` helper: finds it, starts it, restarts it if it
 //! exits, and asks it to save its state when the daemon stops.
 //!
-//! The engine has no torrents of its own yet. Downloads are added by the
-//! pipelines, which are not built.
+//! The pipelines talk to the engine through [`TorrentEngine`], so they do
+//! not depend on libtorrent or on the helper process. Tests use a fake.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nunatak_engine_proto::client::EngineProcess;
-use nunatak_engine_proto::{Command, Event};
+use nunatak_engine_proto::client::{ClientError, EngineProcess};
+use nunatak_engine_proto::{AddTorrent, Command, Event, FileInfo, Response, TorrentStatus};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -145,9 +148,105 @@ impl Status {
     }
 }
 
+/// Why a request to the engine did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EngineError {
+    /// The engine is not running, or stopped while answering. Worth
+    /// trying again later.
+    #[error("the torrent engine is not available: {0}")]
+    Unavailable(String),
+    /// The engine refused the request.
+    #[error("the torrent engine refused: {0}")]
+    Refused(String),
+    /// The engine answered with a reply of the wrong kind.
+    #[error("unexpected reply from the torrent engine")]
+    Unexpected,
+}
+
+pub type EngineFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, EngineError>> + Send + 'a>>;
+
+/// A BitTorrent engine, as the pipelines see it. The commands are those of
+/// the helper's protocol, so another engine only has to answer them.
+pub trait TorrentEngine: Send + Sync {
+    fn request(&self, command: Command) -> EngineFuture<'_, Response>;
+}
+
+impl dyn TorrentEngine {
+    /// Adds a torrent and returns its name.
+    pub async fn add(&self, add: AddTorrent) -> Result<String, EngineError> {
+        match self.request(Command::Add(add)).await? {
+            Response::Added { torrent } => Ok(torrent),
+            _ => Err(EngineError::Unexpected),
+        }
+    }
+
+    pub async fn remove(&self, torrent: &str, delete_files: bool) -> Result<(), EngineError> {
+        self.request(Command::Remove {
+            torrent: torrent.to_owned(),
+            delete_files,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn files(&self, torrent: &str) -> Result<Vec<FileInfo>, EngineError> {
+        match self
+            .request(Command::Files {
+                torrent: torrent.to_owned(),
+            })
+            .await?
+        {
+            Response::Files { files } => Ok(files),
+            _ => Err(EngineError::Unexpected),
+        }
+    }
+
+    pub async fn status(&self) -> Result<Vec<TorrentStatus>, EngineError> {
+        match self.request(Command::Status).await? {
+            Response::Status { torrents } => Ok(torrents),
+            _ => Err(EngineError::Unexpected),
+        }
+    }
+}
+
+/// An engine that is never available, for when it is turned off or missing.
+pub struct NoEngine;
+
+impl TorrentEngine for NoEngine {
+    fn request(&self, _command: Command) -> EngineFuture<'_, Response> {
+        Box::pin(async {
+            Err(EngineError::Unavailable(
+                "turned off or not installed".into(),
+            ))
+        })
+    }
+}
+
+/// The helper process the supervisor is running, if any.
+#[derive(Clone)]
+pub struct EngineHandle {
+    current: watch::Receiver<Option<Arc<EngineProcess>>>,
+}
+
+impl TorrentEngine for EngineHandle {
+    fn request(&self, command: Command) -> EngineFuture<'_, Response> {
+        let engine = self.current.borrow().clone();
+        Box::pin(async move {
+            let Some(engine) = engine else {
+                return Err(EngineError::Unavailable("not running".into()));
+            };
+            engine.request(command).await.map_err(|e| match e {
+                ClientError::Engine(message) => EngineError::Refused(message),
+                other => EngineError::Unavailable(other.to_string()),
+            })
+        })
+    }
+}
+
 /// A running supervisor.
 pub struct Supervisor {
     status: watch::Receiver<Status>,
+    current: watch::Receiver<Option<Arc<EngineProcess>>>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -155,6 +254,13 @@ pub struct Supervisor {
 impl Supervisor {
     pub fn status(&self) -> watch::Receiver<Status> {
         self.status.clone()
+    }
+
+    /// Sends requests to whichever helper process is running.
+    pub fn handle(&self) -> EngineHandle {
+        EngineHandle {
+            current: self.current.clone(),
+        }
     }
 
     /// Asks the engine to save its state and exit, and waits for it.
@@ -171,8 +277,16 @@ impl Supervisor {
 pub fn start(settings: Settings, state_dir: PathBuf) -> Supervisor {
     let (status_tx, status) = watch::channel(Status::new(State::Starting));
     let (stop, stop_rx) = watch::channel(false);
-    let task = tokio::spawn(supervise(settings, state_dir, status_tx, stop_rx));
-    Supervisor { status, stop, task }
+    let (current_tx, current) = watch::channel(None);
+    let task = tokio::spawn(supervise(
+        settings, state_dir, status_tx, current_tx, stop_rx,
+    ));
+    Supervisor {
+        status,
+        current,
+        stop,
+        task,
+    }
 }
 
 /// Finds the helper: the configured path, else next to the running
@@ -221,6 +335,7 @@ async fn supervise(
     settings: Settings,
     state_dir: PathBuf,
     status: watch::Sender<Status>,
+    current: watch::Sender<Option<Arc<EngineProcess>>>,
     mut stop: watch::Receiver<bool>,
 ) {
     let Some(binary) = find_binary(settings.binary.as_deref()) else {
@@ -245,18 +360,22 @@ async fn supervise(
         let started = Instant::now();
         let error = match launch(&binary, &state_dir, &settings).await {
             Ok(engine) => {
+                let engine = Arc::new(engine);
                 let info = engine.info().clone();
                 tracing::info!(
                     version = %info.version,
                     libtorrent = %info.libtorrent,
                     "torrent engine running"
                 );
+                current.send_replace(Some(engine.clone()));
                 status.send_modify(|s| {
                     s.state = State::Running;
                     s.version = Some(info.version);
                     s.libtorrent = Some(info.libtorrent);
                 });
-                match watch_engine(&engine, &status, &mut stop).await {
+                let outcome = watch_engine(&engine, &status, &mut stop).await;
+                current.send_replace(None);
+                match outcome {
                     Outcome::Stop => {
                         tracing::info!("stopping the torrent engine");
                         match engine.shutdown(SHUTDOWN_TIMEOUT).await {
