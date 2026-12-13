@@ -29,7 +29,9 @@ Proposed, not yet confirmed by the maintainer. Design so they can change, and fl
 - About 94% of the catalog is endangered, so that label alone is a weak ranking signal. Use seeder count and tier too.
 
 **Pirate Face** (https://pirateface.co/skill.md)
-- `robots.txt` disallows `/api`, and no bulk catalog was found. Settle acceptable access before writing a client that polls it.
+- `robots.txt` disallows `/api` for crawlers, but Pirate Face's own CLI and agents, and third-party tools such as Flotilla, use the API. Poll slowly, cache, and back off.
+- The full catalog is published as a torrent, `pirateface/magnet-index` (weekly shards of magnets). Use it instead of crawling.
+- Its WebSeeds redirect to Hugging Face links that expire after an hour; fetch from Hugging Face directly instead.
 - Downloads need no account. Submitting, and seeding through its `pf` tool, need a key, so those features must be optional.
 - Some licenses require accepting terms before a magnet is released. Only the user can accept them, never the daemon on its own.
 

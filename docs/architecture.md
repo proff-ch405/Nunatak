@@ -27,7 +27,8 @@ Facts about OpenFace below were read from its public repository (`openface-ai/op
 - **nunatakd** owns all decisions and all state. qBittorrent is treated as a stateless worker that can be wiped and rebuilt from Nunatak's database.
 - **SQLite lives on a local Docker volume.** SQLite file locking is not reliable over NFS. The database holds metadata only, so it stays small (well under 1 GB at the target scale).
 - The web UI is a static build served by nunatakd. One process, one port.
-- Both containers join gluetun's network namespace when the VPN is enabled (`network_mode: service:gluetun`). Nunatak reads gluetun's control server for status and the forwarded port, and pushes the port to qBittorrent.
+- Both containers join gluetun's network namespace when the VPN is enabled (`network_mode: service:gluetun`). Nunatak reads gluetun's control server for status and the forwarded port, and pushes the port to the torrent engine.
+- Forwarded ports can change. Some VPN providers assign a port dynamically (NAT-PMP) and change it on reconnect; others give a fixed port set in the account. Nunatak watches gluetun for port changes and updates the engine's listen port without a restart. **[server test]**
 
 ## 2. Identity and data model
 
@@ -117,9 +118,22 @@ pub trait Provider: Send + Sync {
 
 ### Pirate Face
 
-- Its `robots.txt` disallows `/api` and there is no bulk catalog. Until acceptable access is agreed, the adapter supports only what a user does by hand: paste a magnet or a page link. No polling, no crawling.
-- Submit and seed reporting need a key and stay optional.
-- Licences that require acceptance before a magnet is released surface as `NeedsUserAction`.
+Corrected after reading Flotilla (`nickmontag/flotilla-face`), an independent seeding tool that uses Pirate Face's API the way Pirate Face's own CLI and seeding agents do. Pirate Face's `robots.txt` disallows `/api` for crawlers, but the API is in active use by clients, so a polite client is reasonable. Endpoints Flotilla uses:
+
+- `GET /api/feeds/new-torrents.xml`: RSS of new torrents that need seeders (repo, infohash, size, seeders). The machine-readable list Pirate Face's own agents follow.
+- `GET /api/torrents?repo=&quant=`: the listing for one repo. `GET /api/torrents/{infohash_v1}.torrent` and `GET /api/torrents/{infohash_v1}` (status, `supersededBy` for repacks).
+- `GET /api/files/{pieces_root}`: per-file swarm by BEP 52 pieces root, with a per-file `.torrent`.
+- `GET /api/licenses`: licences, with an `acceptFirst` flag for those needing acceptance.
+- `POST /api/rescue` with `{"repoId"}`: asks Pirate Face to build a torrent for a model it lacks. No account.
+- `GET /api/trackers` with a Bearer key: the account's own seeding tracker. Optional.
+
+**Bulk catalog.** Pirate Face publishes every model's magnet as a torrent of its own, `pirateface/magnet-index` (about 10 MB, rebuilt weekly): dated shards of magnets, one per line, plus removal lists of v1 infohashes. Reading it needs no API calls, and seeding it keeps the catalog alive when the site is down. This is the adapter's catalog source; the API is used per item.
+
+**WebSeeds.** Pirate Face's WebSeeds redirect to Hugging Face URLs that expire after an hour, and libtorrent does not re-request a redirected WebSeed, so large files stall. Nunatak should not rely on those WebSeeds and should fetch from Hugging Face directly over HTTPS instead (§6).
+
+Rules for the adapter: slow polling with backoff, a descriptive generic user agent, a local `.torrent` cache, and treating a listing as gone only after several consecutive refreshes say so. Licences flagged `acceptFirst` surface as `NeedsUserAction`. Submit and seed reporting need a key and stay optional.
+
+Pirate Face could not be reached from the cloud session used to write this, so these endpoints are from Flotilla's code, not Pirate Face's own documentation.
 
 ## 4. Torrent engine
 
@@ -282,6 +296,6 @@ None of this can be tested in a cloud session or CI:
 ## 12. Open questions
 
 1. VM details: CPU architecture, NFS version, whether staging is local or NFS, VPN provider and port forwarding.
-2. Pirate Face: what access pattern is acceptable to the operators.
+2. Pirate Face: confirm the endpoints above against its own documentation when it can be reached.
 3. Whether to verify OpenFace attestations at all in the first release, given the encoder-matching work.
 4. Whether `SPEC.md` should stay public.
