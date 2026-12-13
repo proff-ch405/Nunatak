@@ -16,6 +16,11 @@
 //! path = "/data/bulk"
 //! roles = ["archive"]
 //! budget = "40 TB"
+//!
+//! [openface]          # optional; these are the defaults
+//! enabled = true
+//! url = "https://openface.co"
+//! interval_minutes = 60
 //! ```
 
 use std::net::SocketAddr;
@@ -23,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::providers::openface;
 use crate::storage::{self, VolumeSpec};
 
 /// Environment variable holding the address the HTTP server binds to.
@@ -119,19 +125,22 @@ impl Config {
     }
 }
 
+/// Settings from the config file.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileConfig {
+pub struct FileConfig {
     #[serde(default, rename = "volume")]
-    volumes: Vec<VolumeSpec>,
+    pub volumes: Vec<VolumeSpec>,
+    #[serde(default)]
+    pub openface: openface::Settings,
 }
 
-/// Reads and checks the storage volumes in the config file. A missing file
-/// means no volumes: the daemon still runs and reports that storage is not set up.
-pub fn load_volumes(path: &Path) -> Result<Vec<VolumeSpec>, ConfigError> {
+/// Reads and checks the config file. A missing file means defaults and no
+/// volumes: the daemon still runs and reports that storage is not set up.
+pub fn load_file(path: &Path) -> Result<FileConfig, ConfigError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FileConfig::default()),
         Err(e) => {
             return Err(ConfigError::Read {
                 path: path.into(),
@@ -139,10 +148,10 @@ pub fn load_volumes(path: &Path) -> Result<Vec<VolumeSpec>, ConfigError> {
             });
         }
     };
-    parse_volumes(path, &text)
+    parse_file(path, &text)
 }
 
-fn parse_volumes(path: &Path, text: &str) -> Result<Vec<VolumeSpec>, ConfigError> {
+fn parse_file(path: &Path, text: &str) -> Result<FileConfig, ConfigError> {
     let file: FileConfig = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: path.into(),
         reason: e.to_string(),
@@ -151,7 +160,7 @@ fn parse_volumes(path: &Path, text: &str) -> Result<Vec<VolumeSpec>, ConfigError
         path: path.into(),
         reason: e.to_string(),
     })?;
-    Ok(file.volumes)
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -199,7 +208,7 @@ mod tests {
             roles = ["archive"]
             budget = 40000000000000
         "#;
-        let vols = parse_volumes(Path::new("t.toml"), text).unwrap();
+        let vols = parse_file(Path::new("t.toml"), text).unwrap().volumes;
         assert_eq!(vols.len(), 2);
         assert_eq!(vols[0].budget, 800_000_000_000);
         assert_eq!(vols[1].budget, 40_000_000_000_000);
@@ -211,7 +220,7 @@ mod tests {
         let p = Path::new("t.toml");
         // Unknown key.
         assert!(matches!(
-            parse_volumes(
+            parse_file(
                 p,
                 "[[volume]]\nname = \"a\"\npath = \"/a\"\nroles = [\"download\", \"archive\"]\nbudget = 1\nspeed = \"fast\"\n"
             ),
@@ -219,7 +228,7 @@ mod tests {
         ));
         // Unknown role.
         assert!(matches!(
-            parse_volumes(
+            parse_file(
                 p,
                 "[[volume]]\nname = \"a\"\npath = \"/a\"\nroles = [\"cache\"]\nbudget = 1\n"
             ),
@@ -227,7 +236,7 @@ mod tests {
         ));
         // Parses, but no archive role anywhere.
         assert!(matches!(
-            parse_volumes(
+            parse_file(
                 p,
                 "[[volume]]\nname = \"a\"\npath = \"/a\"\nroles = [\"download\"]\nbudget = \"1 GB\"\n"
             ),
@@ -238,11 +247,22 @@ mod tests {
     #[test]
     fn missing_file_means_no_volumes() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(
-            load_volumes(&dir.path().join("none.toml"))
-                .unwrap()
-                .is_empty()
-        );
+        let file = load_file(&dir.path().join("none.toml")).unwrap();
+        assert!(file.volumes.is_empty());
+        assert_eq!(file.openface, openface::Settings::default());
+    }
+
+    #[test]
+    fn openface_settings_parse() {
+        let file = parse_file(
+            Path::new("t.toml"),
+            "[openface]\nenabled = false\ninterval_minutes = 5\n",
+        )
+        .unwrap();
+        assert!(!file.openface.enabled);
+        assert_eq!(file.openface.url, openface::DEFAULT_URL);
+        // Intervals below ten minutes are raised to ten.
+        assert_eq!(file.openface.interval().as_secs(), 600);
     }
 
     #[test]

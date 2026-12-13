@@ -9,7 +9,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 ## Status
 
-Early development. The daemon serves a health check, a placeholder web page and a storage report: it reads the configured storage volumes, checks each one, and records budgets, usage and space reservations in its database. It does not download, seed or archive anything yet.
+Early development. The daemon serves a health check, a placeholder web page and a read-only JSON API. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly into its database. It does not download, seed or archive anything yet.
 
 ## Planned
 
@@ -63,7 +63,7 @@ docker build --platform linux/amd64 -t nunatak:dev .
 docker run --rm -p 8080:8080 nunatak:dev
 ```
 
-Then open http://localhost:8080. The health check is at http://localhost:8080/healthz and the storage report at http://localhost:8080/api/v1/storage.
+Then open http://localhost:8080. The health check is at http://localhost:8080/healthz. The API has `/api/v1/storage`, `/api/v1/providers` and `/api/v1/catalog` (filters: `q`, `repo_type`, `tier`, `health`, `include_stale`, `limit`, `offset`).
 
 ## Configuration
 
@@ -94,6 +94,15 @@ budget = "40 TB"
 ```
 
 Nunatak creates and uses only a `nunatak/` folder inside each volume's path. At start-up it checks that each folder is writable and whether files can be hardlinked and renamed between volumes, which decides whether data can move without copying. An unmounted path is reported, never created. See [docs/deployment.md](docs/deployment.md) for advice on mounts and network storage.
+
+Provider settings are optional. These are the defaults:
+
+```toml
+[openface]
+enabled = true
+url = "https://openface.co"
+interval_minutes = 60   # at least 10
+```
 
 ## License
 

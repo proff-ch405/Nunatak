@@ -1,0 +1,126 @@
+//! OpenFace catalog sync against a local mock server. No live provider is used.
+
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use nunatakd::catalog::store;
+use nunatakd::providers::openface::{self, CATALOG_PATH, Client, SyncError, SyncOutcome};
+use tower::ServiceExt;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const FIXTURE: &str = include_str!("../fixtures/openface-catalog.jsonl");
+const ETAG: &str = "W/\"abc123\"";
+
+async fn setup() -> (MockServer, sqlx::SqlitePool, i64, Client) {
+    let server = MockServer::start().await;
+    let pool = nunatakd::db::open_in_memory().await.unwrap();
+    let id = store::ensure_provider(&pool, openface::KIND, openface::KIND)
+        .await
+        .unwrap();
+    let client = Client::new(&server.uri()).unwrap();
+    (server, pool, id, client)
+}
+
+async fn get_json(app: axum::Router, uri: &str) -> serde_json::Value {
+    let resp = app
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn full_sync_then_not_modified() {
+    let (server, pool, id, client) = setup().await;
+    // Conditional request: answered with 304. Mounted first so it takes priority.
+    Mock::given(method("GET"))
+        .and(path(CATALOG_PATH))
+        .and(header("if-none-match", ETAG))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(CATALOG_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", ETAG)
+                .set_body_string(FIXTURE),
+        )
+        .mount(&server)
+        .await;
+
+    let first = openface::sync_once(&pool, id, &client).await.unwrap();
+    let SyncOutcome::Updated { stats, issues } = first else {
+        panic!("expected a full sync, got {first:?}");
+    };
+    assert!(issues.is_empty());
+    assert_eq!((stats.items, stats.new_listings), (5, 5));
+
+    let second = openface::sync_once(&pool, id, &client).await.unwrap();
+    assert!(matches!(second, SyncOutcome::Unchanged));
+
+    // The API shows the provider and its listings.
+    let state = nunatakd::AppState::new(pool.clone(), vec![]);
+    let web = tempfile::tempdir().unwrap();
+    let app = nunatakd::router(web.path(), state);
+
+    let providers = get_json(app.clone(), "/api/v1/providers").await;
+    assert_eq!(providers[0]["name"], "openface");
+    assert_eq!(providers[0]["listings"], 5);
+    assert!(providers[0]["last_sync_at"].is_string());
+    assert!(providers[0]["last_error"].is_null());
+
+    let all = get_json(app.clone(), "/api/v1/catalog").await;
+    assert_eq!(all["total"], 5);
+    let datasets = get_json(app.clone(), "/api/v1/catalog?repo_type=dataset&q=FINEPDFS").await;
+    assert_eq!(datasets["total"], 2);
+    assert!(datasets["items"][0]["subset"].is_string());
+    let page = get_json(app.clone(), "/api/v1/catalog?limit=2&offset=4").await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    let arc = get_json(app, "/api/v1/catalog?q=ai2_arc").await;
+    assert_eq!(arc["items"][0]["health"], "immortal");
+    assert_eq!(arc["items"][0]["file_count"], 8);
+    assert_eq!(arc["items"][0]["ready"], true);
+}
+
+#[tokio::test]
+async fn rate_limit_is_recorded_and_respected() {
+    let (server, pool, id, client) = setup().await;
+    Mock::given(method("GET"))
+        .and(path(CATALOG_PATH))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .mount(&server)
+        .await;
+
+    let err = openface::sync_once(&pool, id, &client).await.unwrap_err();
+
+    assert_eq!(err.retry_after(), Some(Duration::from_secs(120)));
+    let status = &nunatakd::providers::statuses(&pool).await.unwrap()[0];
+    assert!(status.last_error.as_deref().unwrap().contains("429"));
+    assert!(status.last_attempt_at.is_some());
+    assert!(status.last_sync_at.is_none());
+}
+
+#[tokio::test]
+async fn garbage_catalog_changes_nothing() {
+    let (server, pool, id, client) = setup().await;
+    Mock::given(method("GET"))
+        .and(path(CATALOG_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>maintenance</html>\n"))
+        .mount(&server)
+        .await;
+
+    let err = openface::sync_once(&pool, id, &client).await.unwrap_err();
+
+    assert!(matches!(err, SyncError::Empty { issues: 1 }));
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM listing")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}

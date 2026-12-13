@@ -1,13 +1,15 @@
 //! Nunatak daemon library: configuration, database, storage and the HTTP router.
 
+pub mod catalog;
 pub mod config;
 pub mod db;
+pub mod providers;
 pub mod storage;
 
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
@@ -97,6 +99,29 @@ async fn get_storage(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
+async fn get_providers(State(state): State<AppState>) -> Response {
+    match providers::statuses(&state.pool).await {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => {
+            tracing::error!("cannot read providers: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "cannot read providers").into_response()
+        }
+    }
+}
+
+async fn get_catalog(
+    State(state): State<AppState>,
+    Query(query): Query<catalog::query::CatalogQuery>,
+) -> Response {
+    match catalog::query::list(&state.pool, &query).await {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => {
+            tracing::error!("cannot read catalog: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "cannot read catalog").into_response()
+        }
+    }
+}
+
 /// Probes every volume, scans usage and records the results. Blocking
 /// filesystem work runs on a blocking thread.
 pub async fn refresh_storage(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
@@ -162,7 +187,10 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
     let index = web_dir.join("index.html");
     let static_files = ServeDir::new(web_dir).fallback(ServeFile::new(index));
 
-    let api = Router::new().route("/storage", get(get_storage));
+    let api = Router::new()
+        .route("/storage", get(get_storage))
+        .route("/providers", get(get_providers))
+        .route("/catalog", get(get_catalog));
 
     Router::new()
         .route("/healthz", get(healthz))
