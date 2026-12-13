@@ -289,7 +289,23 @@ nunatak engine rebuild        # re-register every torrent from the database
 - With the VPN enabled, a kill switch is gluetun's job; Nunatak also refuses to start torrent and provider traffic while gluetun reports down, unless the user has chosen "run without VPN".
 - NFS: run containers with a fixed UID/GID that matches the export's ownership. Hardlinks and renames need the staging and archive trees to be writable by that ID.
 
-## 11. Needs testing on the server
+## 11. Deployment notes
+
+These apply to a common homelab setup: Docker inside a Proxmox LXC container, with storage on a separate NAS over NFS. Nunatak ships as one Compose file (gluetun plus Nunatak) that works with plain `docker compose` and with Compose managers such as Dockge.
+
+**Mount one parent, not two siblings.** Hardlinks and atomic renames fail with `EXDEV` across mount points, even when both are on the same filesystem. Mount one parent directory per filesystem into the container (for example `/data`) and configure staging and archive as paths under it. This matches the usual Servarr advice. Nunatak's start-up probe (§5) reports which volume pairs can hardlink.
+
+**NFS into an LXC container.** An unprivileged LXC container cannot mount NFS itself. The usual pattern is to mount the export on the Proxmox host and bind-mount it into the container (`mpN:`), then bind-mount it again into Docker. Unprivileged containers shift UIDs (container 1000 is host 101000 by default), so the NAS export must map that UID, or the container needs a matching ID map. Run Nunatak with a fixed UID and GID and document the mapping.
+
+**Staging placement.** Staging on local SSD on the Docker host is fastest for downloads, but then every migration is a cross-filesystem copy over the network. A 2 TB model at a realistic 500 to 900 MB/s over 10 GbE NFS takes roughly 40 to 70 minutes plus a verify pass. Staging on an SSD pool on the NAS keeps both on the network but may allow a rename if staging and archive are in one dataset. Both work; the budget and reservation rules in §5 cover either. **[server test]**
+
+**NFS mount options.** NFS 4.2, `hard` mounts, large `rsize`/`wsize`, and `nconnect` where supported. Soft mounts can turn a network blip into silent write errors. **[server test]**
+
+**gluetun in LXC.** gluetun needs `/dev/net/tun` and `NET_ADMIN`. In an LXC container the TUN device must be passed through in the container config. WireGuard needs the module loaded on the Proxmox host kernel.
+
+**Reaching the UI.** The UI and download links are published through gluetun's network namespace and served to the LAN. For access from elsewhere, a tailnet (for example Tailscale on the Docker host) or a reverse proxy is preferred to exposing a port to the internet. If gluetun's firewall blocks replies to the LAN or tailnet, list those ranges in `FIREWALL_OUTBOUND_SUBNETS`. Client downloads go over the LAN or tailnet, not the VPN. **[server test]**
+
+## 12. Needs testing on the server
 
 None of this can be tested in a cloud session or CI:
 - libtorrent at 1000 seeding torrents: memory, CPU, announce load, alert volume.
@@ -299,9 +315,9 @@ None of this can be tested in a cloud session or CI:
 - gluetun port forwarding with the chosen VPN provider.
 - Canonical-packed HTTP download passing an engine recheck against the OpenFace torrent.
 
-## 12. Open questions
+## 13. Open questions
 
-1. VM details: CPU architecture, NFS version, whether staging is local or NFS, VPN provider and port forwarding.
+1. Staging placement (local SSD or NAS) and whether the LXC container is privileged.
 2. Whether to support Pirate Face's seeding points and submissions in the first release.
 3. Whether to verify OpenFace attestations at all in the first release, given the encoder-matching work.
 4. Whether `SPEC.md` should stay public.
