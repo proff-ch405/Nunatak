@@ -1,0 +1,160 @@
+/*
+ * Uses only values from branding/tokens/tokens.css.
+ *
+ * The brand kit has no dark-mode surface or border tokens. Until those are
+ * reviewed, dark mode uses Granite as the ground and existing on-dark text
+ * tokens, and cards are drawn with a border instead of a raised surface.
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+:root {
+  color-scheme: light dark;
+  --page-bg: var(--nk-glacier);
+  --card-bg: var(--nk-surface);
+  --card-border: var(--nk-border);
+  --text: var(--nk-text);
+  --text-secondary: var(--nk-text-secondary);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page-bg: var(--nk-granite);
+    --card-bg: var(--nk-granite);
+    --card-border: var(--nk-text-secondary);
+    --text: var(--nk-text-on-dark);
+    --text-secondary: var(--nk-text-on-dark-secondary);
+  }
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--page-bg);
+  color: var(--text);
+  font-family: var(--nk-font-body);
+  font-size: 16px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+  text-underline-offset: 0.2em;
+}
+
+a:focus-visible {
+  outline: 2px solid var(--nk-lichen);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+.page {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 0 clamp(1rem, 4vw, 2.5rem);
+}
+
+/*
+ * The lockup is 200 units tall and its ice band is 40 units, so the
+ * required clear space (twice the band) is 40% of the lockup's height.
+ * The page's side padding (at least 1rem) covers the left edge.
+ */
+.site-header {
+  --lockup-height: 32px;
+  padding: calc(var(--lockup-height) * 0.4 + 1rem) 0;
+}
+
+.lockup img {
+  display: block;
+  height: var(--lockup-height);
+  width: auto;
+}
+
+.content {
+  flex: 1;
+  padding: clamp(1rem, 5vw, 3rem) 0;
+}
+
+h1,
+h2 {
+  font-family: var(--nk-font-display);
+  font-weight: 600;
+  line-height: 1.15;
+  margin: 0 0 1rem;
+}
+
+h1 {
+  font-size: clamp(1.75rem, 4vw + 0.5rem, 2.75rem);
+  max-width: 20ch;
+}
+
+h2 {
+  font-size: 0.8125rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.lede {
+  max-width: 60ch;
+  color: var(--text-secondary);
+  margin: 0 0 1rem;
+}
+
+.card {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--nk-radius-card);
+  padding: 1.25rem 1.5rem;
+  margin-top: 2rem;
+  max-width: 28rem;
+}
+
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0;
+  font-weight: 500;
+}
+
+.status-version {
+  font-weight: 400;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * The kit has no status colors. Lichen marks the running state (the kit
+ * allows it as a single accent dot); other states use a hollow Rime ring.
+ * The text always states the status, so color is never the only signal.
+ */
+.status-dot {
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 50%;
+  border: 2px solid var(--nk-rime);
+  flex: none;
+}
+
+.status-line[data-state="ok"] .status-dot {
+  background: var(--nk-lichen);
+  border-color: var(--nk-lichen);
+}
+
+.site-footer {
+  display: flex;
+  gap: 0.6rem;
+  padding: 1.5rem 0 2rem;
+  border-top: 1px solid var(--card-border);
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+}
