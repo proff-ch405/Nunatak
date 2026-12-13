@@ -1,0 +1,37 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Web
+node_modules/
+dist/
+.vite/
+coverage/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Local data
+/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Model payloads and partial downloads
+*.safetensors
+*.gguf
+*.part
+
+# Claude Code
+.claude/settings.local.json
+.claude/worktrees/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,32 @@
+:root {
+  /* Nunatak brand */
+  --nk-granite: #1F2326;
+  --nk-glacier: #EEF1EF;
+  --nk-rime: #B9C4C6;
+  --nk-lichen: #C9622A; /* accent only */
+
+  /* UI neutrals */
+  --nk-surface: #F8F9F8;
+  --nk-border: #D3D9DA;
+  --nk-text: var(--nk-granite);
+  --nk-text-secondary: #5A6166;
+  --nk-text-on-dark: var(--nk-glacier);
+  --nk-text-on-dark-secondary: #A7B0B4;
+
+  /* Type */
+  --nk-font-display: "Archivo", "Inter", system-ui, sans-serif;
+  --nk-font-body: "Inter", system-ui, sans-serif;
+
+  /* Shape */
+  --nk-radius-card: 20px;
+  --nk-radius-tile: 12px;
+}
+
+/* Live-text wordmark (prefer the SVG files; use this only where text must stay text) */
+.nk-wordmark {
+  font-family: var(--nk-font-display);
+  font-weight: 600;
+  font-stretch: 118%;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
