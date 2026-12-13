@@ -1,6 +1,6 @@
 # Nunatak
 
-Self-hosted archive manager for open-weight models and datasets: a Rust daemon plus a web UI. `SPEC.md` is the source of truth for scope. Read it before planning work.
+Self-hosted archive manager for open-weight models and datasets: a Rust daemon plus a web UI. `SPEC.md` is the source of truth for scope. Read it before planning work. `docs/architecture.md` is the proposed design (draft, under review).
 
 ## Development workflow
 
