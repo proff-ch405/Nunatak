@@ -219,6 +219,21 @@ pub async fn add_usage(pool: &SqlitePool, volume_id: i64, bytes: u64) -> Result<
     Ok(())
 }
 
+/// Takes `bytes` off a volume's recorded usage, for data a job has just
+/// deleted. Never goes below zero.
+pub async fn remove_usage(
+    pool: &SqlitePool,
+    volume_id: i64,
+    bytes: u64,
+) -> Result<(), LedgerError> {
+    sqlx::query("UPDATE volume SET used_bytes = max(0, used_bytes - ?1) WHERE id = ?2")
+        .bind(to_i64(bytes)?)
+        .bind(volume_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Releases a reservation. Releasing one that is already gone is not an error.
 pub async fn release(pool: &SqlitePool, id: i64) -> Result<(), LedgerError> {
     sqlx::query("DELETE FROM reservation WHERE id = ?1")

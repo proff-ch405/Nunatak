@@ -255,7 +255,7 @@ async fn load_progress(pool: &SqlitePool, job_id: i64) -> Result<Progress, StepE
         .unwrap_or_default())
 }
 
-fn engine_error(e: EngineError) -> StepError {
+pub(crate) fn engine_error(e: EngineError) -> StepError {
     match e {
         EngineError::Refused(m) => StepError::Fail(format!("the torrent engine refused: {m}")),
         other => StepError::Retry(other.to_string()),
@@ -348,13 +348,35 @@ async fn pick_and_reserve(
     let summaries = ledger::summaries(&state.pool)
         .await
         .map_err(|e| StepError::Retry(e.to_string()))?;
-    let mut candidates: Vec<_> = summaries
+    let usable: Vec<_> = summaries
         .into_iter()
-        .filter(|s| s.roles.contains(&Role::Download))
         .filter(|s| probe.volume(&s.name).is_some_and(|p| p.ok))
+        .collect();
+    let mut candidates: Vec<_> = usable
+        .iter()
+        .filter(|s| s.roles.contains(&Role::Download))
+        .cloned()
         .collect();
     if candidates.is_empty() {
         return Err(StepError::Fail("no usable download volume".into()));
+    }
+    // A torrent larger than every download volume's whole budget can never
+    // be staged. Until rolling migration is built, it downloads straight
+    // onto an archive volume instead.
+    if candidates.iter().all(|c| c.budget_bytes < size) {
+        let archives: Vec<_> = usable
+            .iter()
+            .filter(|s| s.roles.contains(&Role::Archive) && !s.roles.contains(&Role::Download))
+            .cloned()
+            .collect();
+        if !archives.is_empty() {
+            tracing::info!(
+                job = id,
+                size,
+                "larger than every download volume; downloading straight to an archive volume"
+            );
+            candidates = archives;
+        }
     }
     candidates.sort_by_key(|c| std::cmp::Reverse(c.available_bytes));
     let most = candidates[0].available_bytes;
@@ -375,11 +397,11 @@ async fn pick_and_reserve(
         }
     }
     Err(StepError::Fail(format!(
-        "no download volume has room: {size} bytes needed, {most} bytes free at most"
+        "no volume has room: {size} bytes needed, {most} bytes free at most"
     )))
 }
 
-async fn placement(
+pub(crate) async fn placement(
     pool: &SqlitePool,
     torrent_id: i64,
 ) -> Result<(i64, PathBuf, PathBuf), StepError> {
@@ -516,7 +538,7 @@ async fn expected_file(
     Ok(None)
 }
 
-fn relative(volume_path: &Path, path: &Path) -> String {
+pub(crate) fn relative(volume_path: &Path, path: &Path) -> String {
     path.strip_prefix(volume_path)
         .unwrap_or(path)
         .to_string_lossy()
@@ -524,7 +546,7 @@ fn relative(volume_path: &Path, path: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn inode(path: &Path) -> (Option<i64>, Option<i64>) {
+pub(crate) fn inode(path: &Path) -> (Option<i64>, Option<i64>) {
     use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(path) {
         Ok(m) => (i64::try_from(m.dev()).ok(), i64::try_from(m.ino()).ok()),
@@ -533,7 +555,7 @@ fn inode(path: &Path) -> (Option<i64>, Option<i64>) {
 }
 
 #[cfg(not(unix))]
-fn inode(_path: &Path) -> (Option<i64>, Option<i64>) {
+pub(crate) fn inode(_path: &Path) -> (Option<i64>, Option<i64>) {
     (None, None)
 }
 
@@ -678,11 +700,15 @@ async fn verify(
         "torrent verified; seeding"
     );
     progress.stage = Stage::Seed;
-    if save_progress(&state.pool, id, progress).await? {
-        Ok(Next::Done)
-    } else {
-        Ok(Next::Wait)
+    if !save_progress(&state.pool, id, progress).await? {
+        return Ok(Next::Wait);
     }
+    match super::migrate::queue(state, target.torrent_id).await {
+        Ok(Some(job)) => tracing::info!(job = id, migrate_job = job, "queued the move to archive"),
+        Ok(None) => {}
+        Err(e) => tracing::error!(job = id, "cannot queue the move to archive: {e}"),
+    }
+    Ok(Next::Done)
 }
 
 /// Undoes a failed or cancelled acquire: removes the torrent from the

@@ -8,6 +8,7 @@
 
 pub mod acquire;
 pub mod hash;
+pub mod migrate;
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -188,7 +189,19 @@ pub async fn resume_all(state: &AppState) -> Result<usize, JobError> {
     for &id in &ids {
         spawn(state, id);
     }
-    Ok(ids.len())
+    // Torrents still on a download-only volume, for example after an
+    // archive volume was added to the config.
+    let seeding: Vec<i64> =
+        sqlx::query_scalar("SELECT torrent_id FROM placement WHERE engine_state = 'seeding'")
+            .fetch_all(&state.pool)
+            .await?;
+    let mut queued = 0;
+    for torrent in seeding {
+        if migrate::queue(state, torrent).await?.is_some() {
+            queued += 1;
+        }
+    }
+    Ok(ids.len() + queued)
 }
 
 /// Starts a task to drive job `id`, unless one is already driving it.
@@ -249,6 +262,7 @@ async fn drive_once(state: &AppState, id: i64) -> bool {
         }
         let result = match kind.as_str() {
             acquire::KIND => acquire::step(state, id).await,
+            migrate::KIND => migrate::step(state, id).await,
             other => Err(StepError::Fail(format!("unknown job kind {other:?}"))),
         };
         match result {
@@ -270,13 +284,19 @@ async fn drive_once(state: &AppState, id: i64) -> bool {
             }
             Err(StepError::Fail(why)) => {
                 tracing::warn!(job = id, kind = %kind, "job failed: {why}");
-                if kind == acquire::KIND {
-                    acquire::clean_up(state, id).await;
-                }
+                clean_up(state, &kind, id).await;
                 finish(&state.pool, id, "failed", Some(&why)).await;
                 return false;
             }
         }
+    }
+}
+
+async fn clean_up(state: &AppState, kind: &str, id: i64) {
+    match kind {
+        acquire::KIND => acquire::clean_up(state, id).await,
+        migrate::KIND => migrate::clean_up(state, id).await,
+        _ => {}
     }
 }
 
@@ -350,9 +370,7 @@ pub async fn cancel(state: &AppState, id: i64) -> Result<Job, JobError> {
             action: "cancelled",
         });
     }
-    if job.kind == acquire::KIND {
-        acquire::clean_up(state, id).await;
-    }
+    clean_up(state, &job.kind, id).await;
     audit(
         &state.pool,
         "job.cancel",

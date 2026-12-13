@@ -262,6 +262,8 @@ Register verified torrents with the engine. Keep the active set within configure
 ### Migrate (download → archive)
 Skipped entirely when one volume has both roles.
 
+**Built (first cut):** a `migrate` job is queued when an acquire finishes on a download-only volume, and at start-up for any torrent still on one. It reserves the size on the archive volume with the most room (a full archive leaves the torrent seeding where it is and retries later), hardlinks each file when the probe says the pair can, otherwise copies it with resume from the partial file's length, `fsync`s it and reads it back against the SHA-256 (or against the original when no hash was published). The engine is pointed at the new folder with libtorrent's `move_storage(…, reset_save_path)`, and the download copy is deleted only after the engine reports the new save path. Resume is per file, not per byte offset within a job row. Not built yet: per-volume-pair concurrency settings and measured throughput.
+
 1. If both volumes are the same filesystem, `rename` and update the save path. Done.
 2. Otherwise reserve space on archive, then copy file by file into `<archive>/.../<name>.partial/`. Record the byte offset per file in the job row, so a restart resumes mid-file.
 3. `fsync` each file, re-hash the archive copy, and compare to the expected SHA-256.
@@ -271,6 +273,8 @@ Skipped entirely when one volume has both roles.
 Copy throughput and memory are bounded: fixed-size buffers and configurable concurrency per volume pair (default: one large file at a time, which suits most storage).
 
 ### Rolling migration (snapshots larger than the download volume)
+**Not built yet.** For now a torrent larger than every download volume's whole budget downloads straight onto an archive volume.
+
 The download volume only has to hold data in flight, not whole models. When a snapshot is larger than its free budget, it is fetched in batches of files:
 
 1. The planner sizes each batch automatically: it starts as many files as fit below the download volume's high-water mark (see Backpressure) and adds more as migrations free space. There is no batch-size setting. Selection uses engine file priorities (or per-file HTTP jobs); other files stay at priority 0. A single file larger than the whole download volume is written straight to the archive volume instead.

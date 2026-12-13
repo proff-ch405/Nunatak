@@ -87,6 +87,7 @@ pub mod bridge {
         pub swarm_seeds: i32,
         pub swarm_peers: i32,
         pub error: String,
+        pub save_path: String,
     }
 
     #[derive(Debug, Clone)]
@@ -116,6 +117,7 @@ pub mod bridge {
             torrent: &str,
             priorities: &[u8],
         ) -> Result<()>;
+        fn set_save_path(self: Pin<&mut Engine>, torrent: &str, save_path: &str) -> Result<()>;
         fn connect_peer(self: Pin<&mut Engine>, torrent: &str, ip: &str, port: u16) -> Result<()>;
         fn files(self: &Engine, torrent: &str) -> Result<Vec<File>>;
         fn statuses(self: &Engine) -> Vec<Status>;

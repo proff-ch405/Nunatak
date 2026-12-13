@@ -180,9 +180,19 @@ impl TorrentEngine for FakeEngine {
                             swarm_seeds: None,
                             swarm_peers: None,
                             error: None,
+                            save_path: t.save_path.to_string_lossy().into_owned(),
                         })
                         .collect(),
                 },
+                Command::SetSavePath { torrent, save_path } => {
+                    let mut torrents = self.torrents.lock().unwrap();
+                    let t = torrents
+                        .get_mut(&torrent)
+                        .ok_or_else(|| EngineError::Refused("no such torrent".into()))?;
+                    // Like libtorrent's reset_save_path: nothing moves.
+                    t.save_path = PathBuf::from(save_path);
+                    Response::Done
+                }
                 other => panic!("unexpected command {other:?}"),
             })
         })();
@@ -194,18 +204,42 @@ struct Setup {
     state: AppState,
     engine: Arc<FakeEngine>,
     volume: tempfile::TempDir,
+    /// An archive volume, in the two-volume setups.
+    archive: Option<tempfile::TempDir>,
 }
 
 /// One volume with both roles, and one Pirate Face listing whose files are
 /// `listed` (path inside the repository, data the provider hashed).
 async fn setup(budget: u64, served: Vec<(String, Vec<u8>)>, listed: &[(&str, &[u8])]) -> Setup {
+    setup_with(budget, None, served, listed).await
+}
+
+/// With `archive_budget`, the first volume only downloads and a second
+/// volume, "bulk", is the archive.
+async fn setup_with(
+    budget: u64,
+    archive_budget: Option<u64>,
+    served: Vec<(String, Vec<u8>)>,
+    listed: &[(&str, &[u8])],
+) -> Setup {
     let volume = tempfile::tempdir().unwrap();
-    let specs = vec![VolumeSpec {
+    let mut specs = vec![VolumeSpec {
         name: "main".into(),
         path: volume.path().to_path_buf(),
         roles: vec![Role::Download, Role::Archive],
         budget,
     }];
+    let archive = archive_budget.map(|b| {
+        let dir = tempfile::tempdir().unwrap();
+        specs[0].roles = vec![Role::Download];
+        specs.push(VolumeSpec {
+            name: "bulk".into(),
+            path: dir.path().to_path_buf(),
+            roles: vec![Role::Archive],
+            budget: b,
+        });
+        dir
+    });
     let pool = db::open_in_memory().await.unwrap();
     nunatakd::storage::ledger::sync_volumes(&pool, &specs)
         .await
@@ -263,6 +297,7 @@ async fn setup(budget: u64, served: Vec<(String, Vec<u8>)>, listed: &[(&str, &[u
         state,
         engine,
         volume,
+        archive,
     }
 }
 
@@ -436,7 +471,7 @@ async fn a_torrent_larger_than_the_budget_is_refused() {
         .unwrap();
     let job = settle(&s.state, job.id).await;
     assert_eq!(job.state, "failed");
-    assert!(job.error.unwrap().contains("no download volume has room"));
+    assert!(job.error.unwrap().contains("no volume has room"));
     assert!(s.engine.adds.lock().unwrap().is_empty());
 }
 
@@ -615,4 +650,187 @@ async fn http_api() {
     );
     let r = call("GET", "/api/v1/jobs/9999", None, false).await.unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+/// Pretends the two volumes are different filesystems, so data is copied.
+async fn no_hardlinks(state: &AppState) {
+    let mut probe = state.probe.write().await;
+    for pair in &mut probe.as_mut().unwrap().pairs {
+        pair.hardlink = false;
+        pair.rename = false;
+    }
+}
+
+async fn migration(state: &AppState) -> jobs::Job {
+    for _ in 0..500 {
+        let list = jobs::list(&state.pool, &Default::default()).await.unwrap();
+        if let Some(job) = list.into_iter().find(|j| j.kind == "migrate") {
+            return settle(state, job.id).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no migration was queued");
+}
+
+async fn check_moved(s: &Setup) {
+    let archive = s.archive.as_ref().unwrap().path();
+    let moved = archive
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(&moved).unwrap(), vec![7u8; 5000]);
+    assert!(
+        !s.volume.path().join("nunatak/torrents").join(V2).exists(),
+        "the download copy is gone"
+    );
+    assert!(
+        !archive
+            .join("nunatak/torrents")
+            .join(format!("{V2}.partial"))
+            .exists()
+    );
+    // The engine reads from the archive now.
+    let held = acquire::held(&s.state).await.unwrap();
+    assert_eq!(held[0].volume, "bulk");
+    assert_eq!(
+        held[0].engine.as_ref().unwrap().save_path,
+        archive.join("nunatak/torrents").join(V2).to_string_lossy()
+    );
+    let replicas: Vec<(String, String)> =
+        sqlx::query_as("SELECT v.name, r.state FROM replica r JOIN volume v ON v.id = r.volume_id")
+            .fetch_all(&s.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        replicas,
+        vec![
+            ("bulk".into(), "verified".into()),
+            ("bulk".into(), "verified".into())
+        ]
+    );
+    let used: Vec<(String, i64)> =
+        sqlx::query_as("SELECT name, used_bytes FROM volume ORDER BY name")
+            .fetch_all(&s.state.pool)
+            .await
+            .unwrap();
+    assert!(used[0].1 >= 5008, "bulk counts the data: {used:?}");
+    assert_eq!(
+        scalar(&s.state, "SELECT count(*) FROM reservation").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn moves_to_the_archive_with_hardlinks_on_one_filesystem() {
+    let s = setup_with(1_000_000, Some(1_000_000), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let moved = migration(&s.state).await;
+    assert_eq!(moved.state, "succeeded", "{moved:?}");
+    let progress = moved.progress.unwrap();
+    assert_eq!(progress["zero_copy"], true);
+    assert_eq!(progress["files_done"], 2);
+    check_moved(&s).await;
+}
+
+#[tokio::test]
+async fn copies_verifies_and_moves_across_filesystems() {
+    let s = setup_with(1_000_000, Some(1_000_000), content(), &listed_ok()).await;
+    no_hardlinks(&s.state).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let moved = migration(&s.state).await;
+    assert_eq!(moved.state, "succeeded", "{moved:?}");
+    assert_eq!(moved.progress.unwrap()["zero_copy"], false);
+    check_moved(&s).await;
+}
+
+#[tokio::test]
+async fn a_bad_copy_fails_and_the_original_keeps_seeding() {
+    // A full archive holds the migration back while the test changes the
+    // catalog's hash for weights.bin, so the read-back check cannot match.
+    let s = setup_with(1_000_000, Some(100), content(), &listed_ok()).await;
+    no_hardlinks(&s.state).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    sqlx::query("UPDATE blob SET sha256 = ?1 WHERE size = 5000")
+        .bind("0".repeat(64))
+        .execute(&s.state.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE volume SET budget_bytes = 1000000 WHERE name = 'bulk'")
+        .execute(&s.state.pool)
+        .await
+        .unwrap();
+    let moved = migration(&s.state).await;
+    assert_eq!(moved.state, "failed", "{moved:?}");
+    assert!(moved.error.unwrap().contains("does not match"));
+    let held = acquire::held(&s.state).await.unwrap();
+    assert_eq!(held[0].volume, "main", "still where it was");
+    assert!(
+        s.volume
+            .path()
+            .join("nunatak/torrents")
+            .join(V2)
+            .join("model/weights.bin")
+            .exists()
+    );
+    let archive = s.archive.as_ref().unwrap().path();
+    assert!(
+        !archive
+            .join("nunatak/torrents")
+            .join(format!("{V2}.partial"))
+            .exists()
+    );
+    assert_eq!(
+        scalar(&s.state, "SELECT count(*) FROM reservation").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_full_archive_leaves_the_torrent_seeding_and_waits() {
+    let s = setup_with(1_000_000, Some(100), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let list = jobs::list(&s.state.pool, &Default::default())
+        .await
+        .unwrap();
+    let moving = list.iter().find(|j| j.kind == "migrate").unwrap();
+    assert_eq!(moving.state, "running");
+    assert!(
+        moving
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("no archive volume has room")
+    );
+    assert_eq!(acquire::held(&s.state).await.unwrap()[0].volume, "main");
+}
+
+#[tokio::test]
+async fn a_torrent_larger_than_the_download_volume_goes_straight_to_the_archive() {
+    let s = setup_with(1000, Some(1_000_000), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{job:?}");
+    assert_eq!(job.progress.unwrap()["volume"], "bulk");
+    assert_eq!(acquire::held(&s.state).await.unwrap()[0].volume, "bulk");
+    // Already on the archive: nothing to move.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        scalar(&s.state, "SELECT count(*) FROM job WHERE kind = 'migrate'").await,
+        0
+    );
 }
