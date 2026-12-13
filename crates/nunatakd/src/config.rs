@@ -26,6 +26,9 @@
 //! enabled = true
 //! url = "https://pirateface.co"
 //! interval_hours = 6
+//!
+//! [engine]            # optional; see `engine::Settings` for every key
+//! listen_port = 6881
 //! ```
 
 use std::net::SocketAddr;
@@ -33,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::engine;
 use crate::providers::{openface, pirateface};
 use crate::storage::{self, VolumeSpec};
 
@@ -140,6 +144,8 @@ pub struct FileConfig {
     pub openface: openface::Settings,
     #[serde(default)]
     pub pirateface: pirateface::Settings,
+    #[serde(default)]
+    pub engine: engine::Settings,
 }
 
 /// Reads and checks the config file. A missing file means defaults and no
@@ -280,6 +286,23 @@ mod tests {
         assert_eq!(file.pirateface.interval().as_secs(), 6 * 3600);
         let file = load_file(Path::new("/nonexistent/nunatak.toml")).unwrap();
         assert_eq!(file.pirateface, pirateface::Settings::default());
+    }
+
+    #[test]
+    fn engine_settings_parse() {
+        let file = parse_file(
+            Path::new("t.toml"),
+            "[engine]\nlisten_port = 51413\ndht = false\ndownload_rate_limit = \"50 MB\"\n",
+        )
+        .unwrap();
+        assert_eq!(file.engine.listen_port, 51413);
+        assert!(!file.engine.dht && file.engine.lsd);
+        assert_eq!(file.engine.download_rate_limit, 50_000_000);
+        assert_eq!(file.engine.upload_rate_limit, 0);
+        assert!(matches!(
+            parse_file(Path::new("t.toml"), "[engine]\nport = 1\n"),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]

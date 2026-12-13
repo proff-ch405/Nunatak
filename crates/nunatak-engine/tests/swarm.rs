@@ -1,0 +1,369 @@
+//! Runs real engine processes on 127.0.0.1: one seeds a hybrid torrent, the
+//! other downloads it. No network beyond loopback is used: DHT, local peer
+//! discovery, UPnP and NAT-PMP are off and peers are connected directly.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nunatak_engine::ffi::bridge;
+use nunatak_engine_proto::client::EngineProcess;
+use nunatak_engine_proto::{
+    AddTorrent, Command, Event, Response, Settings, Source, TorrentState, TorrentStatus,
+};
+
+const WAIT: Duration = Duration::from_secs(60);
+
+fn settings() -> Settings {
+    Settings {
+        listen_interfaces: "127.0.0.1:0".into(),
+        dht: false,
+        lsd: false,
+        upnp: false,
+        natpmp: false,
+        ..Settings::default()
+    }
+}
+
+/// Deterministic bytes that do not compress or repeat within a piece.
+fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        })
+        .collect()
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    a: Vec<u8>,
+    b: Vec<u8>,
+    metainfo: Vec<u8>,
+}
+
+/// A folder `set` with two files, and a hybrid torrent of it.
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let set = root.join("seed").join("set");
+    std::fs::create_dir_all(&set).unwrap();
+    let a = noise(300 * 1024 + 17, 1);
+    let b = noise(200 * 1024 + 5, 2);
+    std::fs::write(set.join("a.bin"), &a).unwrap();
+    std::fs::write(set.join("b.bin"), &b).unwrap();
+    let metainfo = bridge::create_torrent(set.to_str().unwrap(), 16 * 1024, &[]).unwrap();
+    Fixture {
+        _dir: dir,
+        root,
+        a,
+        b,
+        metainfo,
+    }
+}
+
+async fn start(state: &Path) -> (EngineProcess, u16) {
+    let exe = Path::new(env!("CARGO_BIN_EXE_nunatak-engine"));
+    let engine = EngineProcess::spawn(exe, &[OsStr::new("--state-dir"), state.as_os_str()])
+        .await
+        .unwrap();
+    let mut events = engine.subscribe();
+    assert_eq!(
+        engine
+            .request(Command::Configure(settings()))
+            .await
+            .unwrap(),
+        Response::Done
+    );
+    let port = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Listening { port, .. } = events.recv().await.unwrap() {
+                return port;
+            }
+        }
+    })
+    .await
+    .expect("engine did not start listening");
+    (engine, port)
+}
+
+async fn add(engine: &EngineProcess, source: Source, save_path: &Path, prio: Vec<u8>) -> String {
+    match engine
+        .request(Command::Add(AddTorrent {
+            source,
+            save_path: save_path.to_str().unwrap().to_owned(),
+            file_priorities: prio,
+            seed_mode: false,
+            paused: false,
+        }))
+        .await
+        .unwrap()
+    {
+        Response::Added { torrent } => torrent,
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+async fn status(engine: &EngineProcess, torrent: &str) -> TorrentStatus {
+    match engine.request(Command::Status).await.unwrap() {
+        Response::Status { torrents } => torrents
+            .into_iter()
+            .find(|t| t.torrent == torrent)
+            .expect("torrent is listed"),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+async fn wait_for_state(engine: &EngineProcess, torrent: &str, want: &[TorrentState]) {
+    let result = tokio::time::timeout(WAIT, async {
+        loop {
+            let s = status(engine, torrent).await;
+            assert_eq!(s.error, None, "torrent error");
+            if want.contains(&s.state) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    if result.is_err() {
+        panic!(
+            "torrent never reached {want:?}; last status {:?}",
+            status(engine, torrent).await
+        );
+    }
+}
+
+async fn file_indexes(engine: &EngineProcess, torrent: &str) -> (usize, Vec<u8>) {
+    let Response::Files { files } = engine
+        .request(Command::Files {
+            torrent: torrent.into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("not a file list")
+    };
+    let b = files
+        .iter()
+        .find(|f| f.path.ends_with("b.bin"))
+        .expect("b.bin listed")
+        .index as usize;
+    // Hybrid torrents pad files to piece boundaries.
+    assert!(files.iter().any(|f| f.pad), "{files:?}");
+    let a = files.iter().find(|f| f.path.ends_with("a.bin")).unwrap();
+    assert_eq!(a.size, 300 * 1024 + 17);
+    (b, vec![4; files.len()])
+}
+
+#[tokio::test]
+async fn a_peer_downloads_chosen_files_then_the_rest_and_resumes_after_restart() {
+    let fx = fixture();
+    let (seeder, seed_port) = start(&fx.root.join("seeder-state")).await;
+    let torrent = add(
+        &seeder,
+        Source::metainfo(&fx.metainfo),
+        &fx.root.join("seed"),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        torrent.len(),
+        64,
+        "hybrid torrents are named by the v2 hash"
+    );
+    wait_for_state(&seeder, &torrent, &[TorrentState::Seeding]).await;
+
+    let leech_state = fx.root.join("leecher-state");
+    let leech_dir = fx.root.join("leech");
+    let (leecher, _) = start(&leech_state).await;
+
+    // First only a.bin.
+    let probe = add(&leecher, Source::metainfo(&fx.metainfo), &leech_dir, vec![]).await;
+    assert_eq!(probe, torrent);
+    let (b_index, mut prio) = file_indexes(&leecher, &torrent).await;
+    prio[b_index] = 0;
+    leecher
+        .request(Command::SetFilePriorities {
+            torrent: torrent.clone(),
+            priorities: prio.clone(),
+        })
+        .await
+        .unwrap();
+    let mut events = leecher.subscribe();
+    leecher
+        .request(Command::ConnectPeer {
+            torrent: torrent.clone(),
+            addr: ([127, 0, 0, 1], seed_port).into(),
+        })
+        .await
+        .unwrap();
+    wait_for_state(&leecher, &torrent, &[TorrentState::Finished]).await;
+    assert_eq!(std::fs::read(leech_dir.join("set/a.bin")).unwrap(), fx.a);
+    assert_ne!(
+        std::fs::read(leech_dir.join("set/b.bin")).ok().as_deref(),
+        Some(fx.b.as_slice()),
+        "b.bin was skipped"
+    );
+    let mut saw_file = false;
+    let mut saw_finished = false;
+    while let Ok(e) = events.try_recv() {
+        match e {
+            Event::FileCompleted { torrent: t, .. } if t == torrent => saw_file = true,
+            Event::Finished { torrent: t } if t == torrent => saw_finished = true,
+            _ => {}
+        }
+    }
+    assert!(saw_file && saw_finished, "file and finish events were sent");
+
+    // Then the rest.
+    prio[b_index] = 4;
+    leecher
+        .request(Command::SetFilePriorities {
+            torrent: torrent.clone(),
+            priorities: prio,
+        })
+        .await
+        .unwrap();
+    wait_for_state(&leecher, &torrent, &[TorrentState::Seeding]).await;
+    assert_eq!(std::fs::read(leech_dir.join("set/b.bin")).unwrap(), fx.b);
+
+    leecher.shutdown(Duration::from_secs(30)).await.unwrap();
+    let resume = leech_state.join("resume").join(format!("{torrent}.resume"));
+    assert!(resume.is_file(), "resume data saved at shutdown");
+
+    // A restarted engine picks up from resume data, without the seeder.
+    seeder.shutdown(Duration::from_secs(30)).await.unwrap();
+    let (leecher, _) = start(&leech_state).await;
+    add(&leecher, Source::metainfo(&fx.metainfo), &leech_dir, vec![]).await;
+    wait_for_state(&leecher, &torrent, &[TorrentState::Seeding]).await;
+
+    // Removing a torrent removes its resume data and leaves its files.
+    let mut events = leecher.subscribe();
+    leecher
+        .request(Command::Remove {
+            torrent: torrent.clone(),
+            delete_files: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Removed { torrent: t } = events.recv().await.unwrap()
+                && t == torrent
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("removed event");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!resume.exists());
+    assert_eq!(std::fs::read(leech_dir.join("set/a.bin")).unwrap(), fx.a);
+    leecher.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_magnet_link_fetches_metadata_from_a_peer() {
+    let fx = fixture();
+    let (seeder, seed_port) = start(&fx.root.join("seeder-state")).await;
+    let torrent = add(
+        &seeder,
+        Source::metainfo(&fx.metainfo),
+        &fx.root.join("seed"),
+        vec![],
+    )
+    .await;
+    wait_for_state(&seeder, &torrent, &[TorrentState::Seeding]).await;
+
+    let (leecher, _) = start(&fx.root.join("leecher-state")).await;
+    let magnet = format!("magnet:?xt=urn:btmh:1220{torrent}&dn=set");
+    let got = add(
+        &leecher,
+        Source::Magnet { uri: magnet },
+        &fx.root.join("leech"),
+        vec![],
+    )
+    .await;
+    assert_eq!(got, torrent);
+    let err = leecher
+        .request(Command::Files {
+            torrent: torrent.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("metadata"), "{err}");
+
+    leecher
+        .request(Command::ConnectPeer {
+            torrent: torrent.clone(),
+            addr: ([127, 0, 0, 1], seed_port).into(),
+        })
+        .await
+        .unwrap();
+    wait_for_state(&leecher, &torrent, &[TorrentState::Seeding]).await;
+    assert_eq!(
+        std::fs::read(fx.root.join("leech/set/b.bin")).unwrap(),
+        fx.b
+    );
+    file_indexes(&leecher, &torrent).await;
+
+    leecher.shutdown(Duration::from_secs(30)).await.unwrap();
+    seeder.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+#[tokio::test]
+async fn bad_requests_get_errors_not_crashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) = start(dir.path()).await;
+    let expect_err = |r: Result<Response, nunatak_engine_proto::client::ClientError>| {
+        r.expect_err("should fail").to_string()
+    };
+
+    let e = expect_err(
+        engine
+            .request(Command::Pause {
+                torrent: "00".into(),
+            })
+            .await,
+    );
+    assert!(e.contains("no such torrent"), "{e}");
+    let e = expect_err(
+        engine
+            .request(Command::Add(AddTorrent {
+                source: Source::metainfo(b"not bencode"),
+                save_path: "/tmp".into(),
+                file_priorities: vec![],
+                seed_mode: false,
+                paused: false,
+            }))
+            .await,
+    );
+    assert!(!e.is_empty());
+    let e = expect_err(
+        engine
+            .request(Command::Add(AddTorrent {
+                source: Source::Magnet {
+                    uri: "magnet:?dn=nothing".into(),
+                },
+                save_path: "/tmp".into(),
+                file_priorities: vec![],
+                seed_mode: false,
+                paused: false,
+            }))
+            .await,
+    );
+    assert!(e.contains("magnet"), "{e}");
+
+    // Still alive.
+    assert!(matches!(
+        engine.request(Command::Status).await.unwrap(),
+        Response::Status { .. }
+    ));
+    let status = engine.shutdown(Duration::from_secs(30)).await.unwrap();
+    assert!(status.success());
+}

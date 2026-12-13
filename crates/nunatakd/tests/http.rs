@@ -136,3 +136,13 @@ async fn storage_without_volumes_says_so() {
     assert_eq!(json["configured"], false);
     assert_eq!(json["volumes"], serde_json::json!([]));
 }
+
+#[tokio::test]
+async fn engine_endpoint_reports_disabled_without_an_engine() {
+    let web = tempdir::Dir::new();
+    let (status, _, body) = get(app(web.path(), vec![]).await, "/api/v1/engine").await;
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["state"], "disabled");
+    assert_eq!(json["restarts"], 0);
+}
