@@ -320,4 +320,3 @@ None of this can be tested in a cloud session or CI:
 1. Staging placement (local SSD or NAS) and whether the LXC container is privileged.
 2. Whether to support Pirate Face's seeding points and submissions in the first release.
 3. Whether to verify OpenFace attestations at all in the first release, given the encoder-matching work.
-4. Whether `SPEC.md` should stay public.
