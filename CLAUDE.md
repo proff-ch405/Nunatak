@@ -7,7 +7,7 @@ Self-hosted archive manager for open-weight models and datasets: a Rust daemon p
 - Code is written in cloud sessions and reaches `main` through pull requests.
 - Unit and integration tests must run without live providers, a VPN or NFS. Use mocks and small fixtures.
 - BitTorrent, gluetun, NFS and scale testing happen on the project's Linux server, not in cloud sessions or CI. Say plainly when something still needs testing there.
-- The deployment target is Linux in Docker.
+- The deployment target is Linux in Docker. Keep the design general: no hardware, storage layout or VPN is required. Platform advice goes in `docs/deployment.md`.
 - This repository is public. Never commit credentials, hostnames, IP addresses, NFS paths or VPN details from a real deployment.
 
 ## Design decisions
@@ -15,8 +15,8 @@ Self-hosted archive manager for open-weight models and datasets: a Rust daemon p
 Items 1 to 5 are confirmed by the maintainer. Design so they can change, and flag anything that depends heavily on one.
 
 1. **Torrent engine:** libtorrent 2.x embedded in a helper process (`nunatak-engine`) behind a Rust trait, with Nunatak's own UI as the only UI. A pure-Rust engine may replace it later. OpenFace uses hybrid v1+v2 torrents with WebSeeds. As of December 2026, `librqbit` does not list BEP 52 or BEP 19 support; pull requests for both are open.
-2. **Budgets:** separate hard limits for staging and archive, with space reserved before a migration. A cross-filesystem move needs room for both copies until verification finishes.
-3. **Zero-copy:** guaranteed only within one filesystem. Hardlinks cannot span staging and archive.
+2. **Storage:** one or more volumes, each with a hard budget and a role (download, archive, or both). Space is reserved before a migration; a cross-filesystem move needs room for both copies until verification finishes. Behaviour comes from probes and measured throughput, not from assumptions about one deployment.
+3. **Zero-copy:** guaranteed only within one filesystem. Hardlinks cannot span filesystems or mount points.
 4. **Users:** one admin, plus expiring download tokens.
 5. **Hugging Face:** a provider in its own right, used for manual adds and HTTP fallback.
 

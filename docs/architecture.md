@@ -10,26 +10,27 @@ Facts about OpenFace below were read from its public repository (`openface-ai/op
             browser (admin UI, token downloads)
                           │ HTTPS (reverse proxy, optional)
 ┌─────────────────────────┴──────────────────────────────────────┐
-│ network namespace shared with gluetun (when the VPN is on)     │
+│ optional: network namespace shared with a VPN container        │
 │                                                                 │
 │  nunatakd (Rust)                       nunatak-engine (child)   │
 │   ├ axum HTTP API + static web UI       ├ libtorrent 2.x        │
 │   ├ scheduler / job runner ─ Unix socket ┤ v1+v2 hybrid, WebSeeds│
-│   ├ provider adapters                    └ data on staging/archive│
+│   ├ provider adapters                    └ data on volumes        │
 │   ├ planner (scoring, budgets)                                   │
 │   ├ verifier, migrator, cleaner                                  │
 │   └ SQLite (local volume, never NFS)                             │
 └─────────────────────────────────────────────────────────────────┘
-          │ NFS                                   │ NFS
-   staging mount (fast)                    archive mount (bulk)
+          │                                       │
+   download volume                         archive volume(s)
+   (any local or network folder)           (may be the same folder)
 ```
 
 - **nunatakd** owns all decisions and all state. **nunatak-engine** is a small helper process in the same container that embeds libtorrent. nunatakd starts and supervises it, and can rebuild its torrent list from the database at any time. A libtorrent crash restarts the helper, not the daemon or the UI.
 - There is one web UI, Nunatak's. The engine has no UI and no network-facing control port.
 - **SQLite lives on a local Docker volume.** SQLite file locking is not reliable over NFS. The database holds metadata only, so it stays small (well under 1 GB at the target scale).
 - The web UI is a static build served by nunatakd. One process, one port.
-- Both containers join gluetun's network namespace when the VPN is enabled (`network_mode: service:gluetun`). Nunatak reads gluetun's control server for status and the forwarded port, and pushes the port to the torrent engine.
-- Forwarded ports can change. Some VPN providers assign a port dynamically (NAT-PMP) and change it on reconnect; others give a fixed port set in the account. Nunatak watches gluetun for port changes and updates the engine's listen port without a restart. **[server test]**
+- **The VPN is optional.** Nunatak runs the same with no VPN, behind gluetun, or behind any other setup that routes its traffic. gluetun is the documented option: Nunatak joins its network namespace (`network_mode: service:gluetun`) and, if given gluetun's control address, reads VPN status and the forwarded port from it.
+- **The listen port comes from one of three places:** gluetun's forwarded port, a fixed port in settings, or UPnP/NAT-PMP on the local router when no VPN is used. Forwarded ports can change (some VPN providers reassign them on reconnect), so Nunatak watches for changes and updates the engine without a restart. **[server test]**
 
 ## 2. Identity and data model
 
@@ -56,7 +57,7 @@ listing         (id, provider_id, snapshot_id, external_id,   -- one provider's 
 torrent         (id, listing_id, infohash_v1, infohash_v2, name, piece_length,
                  metainfo BLOB, magnet, webseeds_json)
 torrent_file    (torrent_id, file_index, path, blob_id)       -- engine path → blob
-volume          (id, role {staging|archive}, mount_path, fs_id, budget_bytes)
+volume          (id, name, path, roles {download, archive}, fs_id, budget_bytes, measured_write_bps, measured_read_bps)
 replica         (id, blob_id, volume_id, rel_path, state, verified_at, inode)
 placement       (torrent_id, volume_id, save_path, engine_state, selected_files_json)
 intent          (snapshot_id, kind {follow|pin|manual|tier}, file_filter, priority, created_at)
@@ -68,7 +69,7 @@ download_token  (id, hash, scope_json, expires_at, created_at, revoked_at)
 
 Notes:
 - `replica.state` is one of `pending`, `writing`, `present`, `verified`, `corrupt`, `deleting`. Only `verified` replicas can be seeded or served.
-- `volume.fs_id` is the filesystem identity used to decide whether a hardlink is possible (see §5). It is probed at start-up by creating a test hardlink, not inferred from mount paths.
+- `volume.fs_id` and the measured throughputs come from probes and real transfers (§5), never from the user describing their hardware.
 - `listing.raw_json` keeps the provider's record as received, so a schema change upstream does not lose data.
 
 ## 3. Provider adapters
@@ -162,7 +163,7 @@ Implementation one is **libtorrent 2.x**, embedded in `nunatak-engine`:
 
 Points to confirm **[server test]**:
 - **Scale.** 1000 seeding torrents in one session: memory, CPU, alert volume, tracker and DHT announce load. Nunatak decides the active set; libtorrent's own queueing limits are raised so they do not interfere.
-- **Disk I/O over NFS.** libtorrent 2.x defaults to memory-mapped I/O. It also offers a POSIX disk I/O backend, which is expected to behave better on NFS. Compare both for memory use and throughput.
+- **Disk I/O over NFS.** libtorrent 2.x defaults to memory-mapped I/O. It also offers a POSIX disk I/O backend, which is expected to behave better on network storage. Expose it as a per-install setting and pick the default after comparing both for memory use and throughput.
 - **Adding already-verified data.** Add with resume data or the "seed mode" flag only after Nunatak has verified every file itself; otherwise let the engine recheck.
 - **Relocation after migration.** After Nunatak copies and verifies (§6), point the torrent at the new path with `move_storage` in "reset save path" mode, so libtorrent does not move files itself. Confirm it resumes seeding without a recheck.
 - **Hybrid torrents and pad files.** libtorrent 2.x handles BEP 47 pad files without writing them to disk. Confirm that a canonical-packed snapshot laid out by Nunatak passes a recheck.
@@ -170,27 +171,47 @@ Points to confirm **[server test]**:
 
 ## 5. Storage, zero-copy and budgets
 
+### Volumes
+
+Storage is a list of **volumes**: folders the container can see, each with a budget and one or both roles.
+
+- **download**: where new data lands. Should handle BitTorrent's scattered writes well.
+- **archive**: where verified data is kept long-term and seeded from.
+
+Supported shapes, all with the same code:
+
+| Setup | Volumes | Behaviour |
+|---|---|---|
+| Single disk or share | one volume with both roles | No migration. Simplest setup. |
+| Fast download tier + bulk archive | one download, one archive | The spec's staging → archive workflow (§6). |
+| Several archive pools | one download, several archives | Placement picks an archive by free budget, then by the user's per-volume preference. |
+
+Nunatak never asks what the hardware is (SSD, HDD, NAS, NFS, ZFS). It works it out:
+
+- **Filesystem relations**, probed at start-up and on change: a test hardlink and a test rename between every pair of volumes. Pairs that pass can move data with zero copies.
+- **Throughput**, measured from real migrations and downloads as a moving average per volume, and shown in the UI. Backpressure and scheduling use these figures, not presets.
+
+The UI may call the roles "staging" and "archive"; they are labels, not assumptions about speed.
+
 ### Layout
 
 ```
-<staging>/nunatak/
+<volume>/nunatak/
     torrents/<infohash_v2>/<torrent name>/...     engine save paths
-    incoming/<job id>/...                         HTTP downloads in progress
-<archive>/nunatak/
-    torrents/<infohash_v2>/<torrent name>/...
+    incoming/<job id>/...                         HTTP downloads in progress (download volumes)
 ```
 
 - Each torrent gets its own save path, so torrents from different providers never collide, even with different names or layouts.
 - When two torrents on the same filesystem contain the same blob, the second gets a **hardlink** to the first replica. No copy, no second download.
 - OpenFace canonical torrents and an HTTP-fetched snapshot of the same `repo@revision` share one layout, so they are the same files.
-- **Zero-copy is guaranteed only within one filesystem.** Hardlinks cannot span staging and archive. Reflinks are not assumed over NFS. If a blob is needed on a volume where it has no replica, it is copied like any other migration.
-- Hardlinks are probed per volume at start-up. TrueNAS datasets exported separately are different filesystems even under one parent mount.
+- **Zero-copy is guaranteed only within one filesystem.** Reflinks are not assumed. If a blob is needed on a volume where it has no replica, it is copied like any other migration.
+- Two mount points are two filesystems for this purpose, even when they lead to the same disk. The probe shows the user which pairs can hardlink.
 
 ### Budgets
 
 - Each volume has its own hard budget. Usage counts every replica once per inode, so hardlinks are not double-counted.
 - A job that writes data first takes a **reservation** for its full expected size. Planning uses `used + reserved`, never just `used`.
-- A cross-filesystem migration reserves the full size on the destination and keeps the source until verification finishes. For that window the snapshot is counted on both volumes.
+- A cross-filesystem migration reserves the full size on the destination and keeps the source until verification finishes. For that window the data is counted on both volumes.
 - Partial downloads reserve the size of the selected files only.
 
 ## 6. Pipelines
@@ -204,10 +225,10 @@ Per provider, on its own interval. Upsert listings, snapshots, blobs and torrent
 The planner runs after every sync and on a timer. It is a pure function from (catalog, intents, local state, budgets, strategy) to a list of desired actions: fetch, select files, seed, migrate, de-seed, delete. In dry-run mode the list is shown and logged, not executed. The audit log records every executed action and its reason.
 
 ### Acquire
-1. Reserve space on staging.
+1. Reserve space on a download volume.
 2. Pick sources in order: local replica (hardlink) → P2P with WebSeeds → plain HTTPS (Hugging Face or provider URLs). Fall back on stall or failure, with per-host rate limits.
 3. HTTP downloads use ranged, resumable requests into `incoming/`, then are moved into the torrent layout with a same-filesystem rename.
-4. Hash every file with SHA-256 while it streams in, so verification does not need a second read over NFS.
+4. Hash every file with SHA-256 while it streams in, so verification does not need a second read.
 
 ### Verify
 - Per-file SHA-256 against the manifest. For v2 torrents, `pieces_root` also lets the engine isolate corruption to one file.
@@ -215,37 +236,39 @@ The planner runs after every sync and on a timer. It is a pure function from (ca
 - A periodic background re-verify reads a small daily slice of the archive at a low I/O priority, so every file is rechecked over a configurable cycle (default 90 days).
 
 ### Seed
-Register verified torrents with the engine. Keep the active set within configured limits, ordered by score. A torrent seeds from whichever volume holds it; seeding is not tied to staging or archive.
+Register verified torrents with the engine. Keep the active set within configured limits, ordered by score. A torrent seeds from whichever volume holds it, whatever its role.
 
-### Migrate (staging → archive)
+### Migrate (download → archive)
+Skipped entirely when one volume has both roles.
+
 1. If both volumes are the same filesystem, `rename` and update the save path. Done.
 2. Otherwise reserve space on archive, then copy file by file into `<archive>/.../<name>.partial/`. Record the byte offset per file in the job row, so a restart resumes mid-file.
 3. `fsync` each file, re-hash the archive copy, and compare to the expected SHA-256.
-4. Rename `.partial` into place, re-register the torrent at the archive path (§4), confirm the engine sees it complete, then delete the staging copy and release the staging reservation.
-5. Any failure leaves the staging copy seeding and the job in `failed` with a reason. Nothing is deleted until the archive copy is verified and registered.
+4. Rename `.partial` into place, re-register the torrent at the archive path (§4), confirm the engine sees it complete, then delete the download-volume copy and release its reservation.
+5. Any failure leaves the original copy seeding and the job in `failed` with a reason. Nothing is deleted until the archive copy is verified and registered.
 
-Copy throughput and memory are bounded: fixed-size buffers, one large file at a time per volume pair by default, configurable concurrency.
+Copy throughput and memory are bounded: fixed-size buffers and configurable concurrency per volume pair (default: one large file at a time, which suits most storage).
 
-### Rolling migration (snapshots larger than staging)
-Staging only has to hold data in flight, not whole models. When a snapshot is larger than the free staging budget, it is fetched in batches of files:
+### Rolling migration (snapshots larger than the download volume)
+The download volume only has to hold data in flight, not whole models. When a snapshot is larger than its free budget, it is fetched in batches of files:
 
-1. The planner selects a batch of files that fits the staging reservation, using engine file priorities (or per-file HTTP jobs). Other files stay at priority 0.
-2. As each file completes and its SHA-256 matches, it is copied to its final place in the archive layout and verified there, using the same steps as above.
-3. The engine is told the file's new location (libtorrent `rename_file` with an absolute path), so it keeps seeding that file from the archive. The staging copy is then deleted and the space released for the next batch.
+1. The planner selects a batch of files that fits the reservation, using engine file priorities (or per-file HTTP jobs). Other files stay at priority 0.
+2. As each file completes and its SHA-256 matches, it is copied to its final place on the archive volume and verified there, using the same steps as above.
+3. The engine is told the file's new location (libtorrent `rename_file` with an absolute path), so it keeps seeding that file from the archive. The download copy is then deleted and the space released for the next batch.
 4. When every file is in the archive, the torrent's save path is reset to the archive folder and the per-file overrides are cleared.
 
-A 2 TB model therefore needs only a few hundred GB of staging. The archive side receives large sequential copies instead of BitTorrent's scattered piece writes, which suits HDD pools. Seeding pieces that span a staging file and an archive file works because libtorrent resolves each file's path separately. **[server test]**
+A model much larger than the download volume can therefore still be fetched. If per-file relocation proves unreliable, the fallback is to hold each batch until the whole snapshot is complete, which needs the full size on the download volume. **[server test]**
 
 ### Backpressure
-When the archive accepts data more slowly than the internet delivers it, staging is the buffer between them. Nunatak measures sustained migration throughput per archive volume and acts on two staging thresholds:
+If an archive volume accepts data more slowly than downloads arrive, the download volume fills. Nunatak compares the measured rates and acts on two thresholds of the download volume's budget, both configurable:
 
-- **High-water mark** (default 80% of the staging budget): no new files are selected for download, and active downloads are rate-limited to the measured migration throughput.
+- **High-water mark** (default 80%): no new files are selected, and active downloads are limited to the measured migration rate.
 - **Low-water mark** (default 60%): normal selection resumes.
 
-Migration copies one large file at a time per archive volume by default, so the pool sees sequential writes, and it yields to seeding reads only by a configurable share. Read-back verification after each copy doubles archive I/O. It stays on by default, because it is the only proof that the archive copy is correct before the staging copy is deleted, but it can be deferred to the periodic re-verify for users who accept that risk. **[server test]**
+When the archive keeps up, or there is only one volume, this never triggers. Read-back verification after each copy doubles archive I/O. It is on by default, because it is the only proof the archive copy is correct before the original is deleted, and can be deferred to the periodic re-verify for users who accept that risk.
 
 ### Clean up
-Candidates are ranked by lowest score. The cleaner never removes anything that is pinned, followed, `manual`, or above the protected-tier threshold, and never deletes a blob that another kept torrent still references. It prefers de-seeding to deleting, and deleting from staging (when an archive copy exists) to deleting from the archive. A hysteresis band (default 5% of budget) stops add/delete thrashing.
+Candidates are ranked by lowest score. The cleaner never removes anything that is pinned, followed, `manual`, or above the protected-tier threshold, and never deletes a blob that another kept torrent still references. It prefers de-seeding to deleting, and deleting a download-volume copy (when an archive copy exists) to deleting from the archive. A hysteresis band (default 5% of budget) stops add/delete thrashing.
 
 ## 7. Priority scoring
 
@@ -304,39 +327,31 @@ nunatak engine rebuild        # re-register every torrent from the database
 - One admin account; download tokens are the only other credential. Token links are capability URLs and should be treated as secrets.
 - Provider keys (Pirate Face, Hugging Face) live in the settings database or environment, never in logs.
 - `security.status = caution_pickle` and Python code in a snapshot are shown prominently. Nunatak never loads or executes model files.
-- With the VPN enabled, a kill switch is gluetun's job; Nunatak also refuses to start torrent and provider traffic while gluetun reports down, unless the user has chosen "run without VPN".
-- NFS: run containers with a fixed UID/GID that matches the export's ownership. Hardlinks and renames need the staging and archive trees to be writable by that ID.
+- When a VPN is configured, its kill switch is the VPN container's job. If Nunatak can read the VPN's status (gluetun), it also holds torrent and provider traffic while the VPN reports down. With no VPN configured, Nunatak says so plainly in the UI.
+- Storage permissions: run the container with a fixed UID and GID that can write every volume.
 
-## 11. Deployment notes
+## 11. Supported setups
 
-These apply to a common homelab setup: Docker inside a Proxmox LXC container, with storage on a separate NAS over NFS. Nunatak ships as one Compose file (gluetun plus Nunatak) that works with plain `docker compose` and with Compose managers such as Dockge.
+Nunatak ships as one Compose file that works with plain `docker compose` and Compose managers. The VPN service is an optional part of it. Everything else adapts at run time (§5):
 
-**Mount one parent, not two siblings.** Hardlinks and atomic renames fail with `EXDEV` across mount points, even when both are on the same filesystem. Mount one parent directory per filesystem into the container (for example `/data`) and configure staging and archive as paths under it. This matches the usual Servarr advice. Nunatak's start-up probe (§5) reports which volume pairs can hardlink.
+- one volume or several, local or network storage, any filesystem;
+- with or without a VPN;
+- UI reached on the LAN, through a reverse proxy, or over a private network such as a tailnet.
 
-**NFS into an LXC container.** An unprivileged LXC container cannot mount NFS itself. The usual pattern is to mount the export on the Proxmox host and bind-mount it into the container (`mpN:`), then bind-mount it again into Docker. Unprivileged containers shift UIDs (container 1000 is host 101000 by default), so the NAS export must map that UID, or the container needs a matching ID map. Run Nunatak with a fixed UID and GID and document the mapping.
+Platform-specific advice (network storage, ZFS, containers inside LXC, VPN containers, remote access) lives in `docs/deployment.md`, not in the design. None of it is required.
 
-**Staging placement.** BitTorrent writes pieces in a scattered order, which HDD pools handle poorly, especially over NFS. Staging on local NVMe or SSD on the Docker host takes those writes, and migration then turns them into sequential copies to the archive. The network is rarely the limit on migration; the archive pool's sustained write speed is. On a fast internet connection that speed can be lower than the download rate, so staging fills during long downloads and Nunatak must apply backpressure (§6). With rolling migration, staging needs room for the files in flight plus a buffer, not for the largest model. A small SSD pool on the NAS is a workable alternative but adds a network hop to every write. **[server test]**
-
-**NFS mount options.** NFS 4.2, `hard` mounts, large `rsize`/`wsize`, and `nconnect` where supported. Soft mounts can turn a network blip into silent write errors. **[server test]**
-
-**ZFS archive datasets.** Use `recordsize=1M` for the archive dataset: model files are large and written once, and large records mean fewer partial-record rewrites and less metadata. Model weights barely compress, so `lz4` (which gives up early on incompressible data) costs little. Over NFS, `sync=standard` without a separate log device can cut HDD pool write speed sharply, because each client commit forces a log write to the HDDs. Nunatak verifies every archive copy by reading it back before deleting the staging copy, so `sync=disabled` on the archive dataset is a reasonable trade: a crash loses at most the last few seconds of a copy, which the migration job redoes. **[server test]**
-
-**gluetun in LXC.** gluetun needs `/dev/net/tun` and `NET_ADMIN`. In an LXC container the TUN device must be passed through in the container config. WireGuard needs the module loaded on the Proxmox host kernel.
-
-**Reaching the UI.** The UI and download links are published through gluetun's network namespace and served to the LAN. For access from elsewhere, a tailnet (for example Tailscale on the Docker host) or a reverse proxy is preferred to exposing a port to the internet. If gluetun's firewall blocks replies to the LAN or tailnet, list those ranges in `FIREWALL_OUTBOUND_SUBNETS`. Client downloads go over the LAN or tailnet, not the VPN. **[server test]**
-
-## 12. Needs testing on the server
+## 12. Needs testing on real hardware
 
 None of this can be tested in a cloud session or CI:
 - libtorrent at 1000 seeding torrents: memory, CPU, announce load, alert volume.
-- libtorrent disk I/O mode over NFS, mmap versus POSIX.
-- Hardlink and rename behaviour on the real NFS exports, and whether staging and archive are one filesystem.
-- Multi-TB migration throughput, resume after interruption, and verify time.
-- gluetun port forwarding with the chosen VPN provider.
+- libtorrent disk I/O modes (memory-mapped and POSIX) on local and network storage.
+- Hardlink and rename probes on network storage.
+- Multi-TB migration between volumes: throughput, resume after interruption, verify time, rolling migration.
+- VPN port forwarding through gluetun, including port changes.
 - Canonical-packed HTTP download passing an engine recheck against the OpenFace torrent.
 
 ## 13. Open questions
 
-1. The default staging batch size and headroom for rolling migration.
+1. Default batch size for rolling migration.
 2. Whether to support Pirate Face's seeding points and submissions in the first release.
 3. Whether to verify OpenFace attestations at all in the first release, given the encoder-matching work.
