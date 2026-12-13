@@ -56,6 +56,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         tracing::info!("OpenFace sync is turned off in the config file");
     }
+    if file.pirateface.enabled {
+        tokio::spawn(nunatakd::providers::pirateface::run(
+            state.pool.clone(),
+            file.pirateface.clone(),
+        ));
+    } else {
+        tracing::info!("Pirate Face sync is turned off in the config file");
+    }
     tokio::spawn({
         let state = state.clone();
         async move {

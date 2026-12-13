@@ -1,0 +1,440 @@
+//! Hugging Face: file lists and checksums at a pinned commit, the download
+//! URL for each file, and the cross-check of another provider's manifest
+//! against them.
+//!
+//! Hugging Face is the upstream for nearly everything Nunatak archives.
+//! OpenFace and Pirate Face publish SHA-256 checksums that they computed
+//! themselves; before trusting a manifest, Nunatak compares it with what
+//! Hugging Face reports for the same commit. Large files are stored in LFS
+//! (or Xet) and Hugging Face gives their SHA-256 directly. Small files are
+//! plain git objects, with only a git hash, so for those the sizes are
+//! compared instead.
+//!
+//! No account is needed for public repositories. Gated repositories answer
+//! 401 or 403 until the user accepts their terms on Hugging Face and gives
+//! Nunatak a token; Nunatak never accepts terms itself.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use super::http::{self, FetchError};
+use crate::catalog::{FileEntry, RepoType, is_hex, safe_path, valid_repo_id};
+
+pub const KIND: &str = "huggingface";
+pub const DEFAULT_URL: &str = "https://huggingface.co";
+const MAX_PAGE_BYTES: u64 = 64 << 20;
+/// Most pages of a file listing to follow. Hugging Face pages hold about a
+/// thousand entries, so this allows very large datasets.
+const MAX_PAGES: usize = 2000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HfError {
+    #[error(transparent)]
+    Fetch(#[from] FetchError),
+    #[error(
+        "the repository is gated or private; accept its terms on Hugging Face and give Nunatak a token"
+    )]
+    Gated,
+    #[error("not found on Hugging Face")]
+    NotFound,
+    #[error("unexpected answer: {0}")]
+    Invalid(String),
+}
+
+impl HfError {
+    fn from_fetch(e: FetchError) -> Self {
+        match e {
+            FetchError::Status {
+                status: 401 | 403, ..
+            } => HfError::Gated,
+            FetchError::Status { status: 404, .. } => HfError::NotFound,
+            other => HfError::Fetch(other),
+        }
+    }
+}
+
+/// One file in a repository at a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HfFile {
+    pub path: String,
+    pub size: u64,
+    /// For files in LFS or Xet storage.
+    pub sha256: Option<String>,
+    /// Git object hash (SHA-1 of the git blob, or of the LFS pointer).
+    pub git_oid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TreeEntry {
+    #[serde(rename = "type")]
+    kind: String,
+    path: String,
+    #[serde(default)]
+    size: u64,
+    oid: Option<String>,
+    lfs: Option<LfsInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LfsInfo {
+    oid: String,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevisionInfo {
+    sha: String,
+}
+
+fn api_kind(repo_type: RepoType) -> &'static str {
+    match repo_type {
+        RepoType::Model => "models",
+        RepoType::Dataset => "datasets",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: Url,
+    token: Option<String>,
+}
+
+impl Client {
+    pub fn new(base_url: &str) -> Result<Self, String> {
+        let base = Url::parse(base_url).map_err(|e| format!("bad URL {base_url:?}: {e}"))?;
+        Ok(Self {
+            http: http::client().map_err(|e| e.to_string())?,
+            base,
+            token: None,
+        })
+    }
+
+    /// Sends `token` with every request, for gated repositories.
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token.filter(|t| !t.is_empty());
+        self
+    }
+
+    /// `{base}/api/{models|datasets}/{owner}/{name}/{what}/{revision}`, with
+    /// the revision as one path segment even if it contains slashes.
+    fn api_url(
+        &self,
+        repo_type: RepoType,
+        repo_id: &str,
+        what: &str,
+        revision: &str,
+    ) -> Result<Url, HfError> {
+        if !valid_repo_id(repo_id) {
+            return Err(HfError::Invalid(format!("bad repository ID {repo_id:?}")));
+        }
+        let (owner, name) = repo_id.split_once('/').unwrap_or_default();
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| HfError::Invalid("base URL cannot have a path".into()))?
+            .clear()
+            .extend(["api", api_kind(repo_type), owner, name, what, revision]);
+        Ok(url)
+    }
+
+    fn get(&self, url: Url) -> reqwest::RequestBuilder {
+        let req = self.http.get(url);
+        match &self.token {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        }
+    }
+
+    /// The commit a branch, tag or commit currently points to.
+    pub async fn resolve(
+        &self,
+        repo_type: RepoType,
+        repo_id: &str,
+        revision: &str,
+    ) -> Result<String, HfError> {
+        let url = self.api_url(repo_type, repo_id, "revision", revision)?;
+        let (body, _) = http::read(self.get(url), MAX_PAGE_BYTES)
+            .await
+            .map_err(HfError::from_fetch)?;
+        let info: RevisionInfo =
+            serde_json::from_slice(&body).map_err(|e| HfError::Invalid(e.to_string()))?;
+        let sha = info.sha.to_ascii_lowercase();
+        if !is_hex(&sha, 40) {
+            return Err(HfError::Invalid(format!("{sha:?} is not a commit")));
+        }
+        Ok(sha)
+    }
+
+    /// Every file of the repository at `revision`, following pages.
+    pub async fn files(
+        &self,
+        repo_type: RepoType,
+        repo_id: &str,
+        revision: &str,
+    ) -> Result<Vec<HfFile>, HfError> {
+        let mut url = self.api_url(repo_type, repo_id, "tree", revision)?;
+        url.query_pairs_mut()
+            .append_pair("recursive", "true")
+            .append_pair("expand", "false");
+        let mut next = Some(url);
+        let mut files = Vec::new();
+        let mut pages = 0;
+        while let Some(url) = next.take() {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(HfError::Invalid(format!("more than {MAX_PAGES} pages")));
+            }
+            let (body, headers) = http::read(self.get(url), MAX_PAGE_BYTES)
+                .await
+                .map_err(HfError::from_fetch)?;
+            let entries: Vec<TreeEntry> =
+                serde_json::from_slice(&body).map_err(|e| HfError::Invalid(e.to_string()))?;
+            for e in entries {
+                if e.kind != "file" {
+                    continue;
+                }
+                if !safe_path(&e.path) {
+                    return Err(HfError::Invalid(format!("unsafe path {:?}", e.path)));
+                }
+                let sha256 = e
+                    .lfs
+                    .as_ref()
+                    .map(|l| l.oid.to_ascii_lowercase())
+                    .filter(|o| is_hex(o, 64));
+                let size = e.lfs.as_ref().and_then(|l| l.size).unwrap_or(e.size);
+                files.push(HfFile {
+                    path: e.path,
+                    size,
+                    sha256,
+                    git_oid: e.oid,
+                });
+            }
+            next = next_link(&headers)
+                .and_then(|u| Url::parse(&u).ok())
+                // Only follow pages on the same server.
+                .filter(|u| u.origin() == self.base.origin());
+        }
+        Ok(files)
+    }
+
+    /// Where to download one file over HTTPS. It redirects to a CDN.
+    pub fn file_url(
+        &self,
+        repo_type: RepoType,
+        repo_id: &str,
+        revision: &str,
+        path: &str,
+    ) -> Result<Url, HfError> {
+        if !valid_repo_id(repo_id) || !safe_path(path) {
+            return Err(HfError::Invalid("bad repository ID or path".into()));
+        }
+        let (owner, name) = repo_id.split_once('/').unwrap_or_default();
+        let mut url = self.base.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| HfError::Invalid("base URL cannot have a path".into()))?;
+            segs.clear();
+            if repo_type == RepoType::Dataset {
+                segs.push("datasets");
+            }
+            segs.extend([owner, name, "resolve", revision]);
+            segs.extend(path.split('/'));
+        }
+        Ok(url)
+    }
+}
+
+/// The `rel="next"` target of a `Link` header.
+fn next_link(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .find_map(|part| {
+            let (target, params) = part.split_once(';')?;
+            let is_next = params
+                .split(';')
+                .any(|p| p.trim().replace(' ', "") == "rel=\"next\"" || p.trim() == "rel=next");
+            let target = target.trim().strip_prefix('<')?.strip_suffix('>')?;
+            is_next.then(|| target.to_owned())
+        })
+}
+
+/// A file whose size or checksum differs between a manifest and Hugging Face.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Mismatch {
+    pub path: String,
+    pub size: u64,
+    pub upstream_size: u64,
+    pub sha256: Option<String>,
+    pub upstream_sha256: Option<String>,
+}
+
+/// How a manifest compares with Hugging Face at the same commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CrossCheck {
+    /// Same size and same SHA-256.
+    pub matched: u64,
+    /// Same size; no SHA-256 to compare, because Hugging Face keeps the file
+    /// in git rather than LFS or the manifest has none.
+    pub size_only: u64,
+    pub mismatched: Vec<Mismatch>,
+    /// In the manifest but not on Hugging Face.
+    pub missing_upstream: Vec<String>,
+    /// On Hugging Face but not in the manifest. Normal for a listing that
+    /// covers part of a snapshot.
+    pub not_in_manifest: u64,
+}
+
+impl CrossCheck {
+    /// Nothing contradicts the manifest.
+    pub fn agrees(&self) -> bool {
+        self.mismatched.is_empty() && self.missing_upstream.is_empty()
+    }
+}
+
+/// Compares a manifest's files with Hugging Face's list for the same commit.
+pub fn cross_check(manifest: &[FileEntry], upstream: &[HfFile]) -> CrossCheck {
+    let by_path: HashMap<&str, &HfFile> = upstream.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut out = CrossCheck::default();
+    let mut seen = 0u64;
+    for f in manifest {
+        let Some(up) = by_path.get(f.path.as_str()) else {
+            out.missing_upstream.push(f.path.clone());
+            continue;
+        };
+        seen += 1;
+        let ours = f.sha256.as_deref().map(str::to_ascii_lowercase);
+        let sha_differs = matches!((&ours, &up.sha256), (Some(a), Some(b)) if a != b);
+        if f.size != up.size || sha_differs {
+            out.mismatched.push(Mismatch {
+                path: f.path.clone(),
+                size: f.size,
+                upstream_size: up.size,
+                sha256: ours,
+                upstream_sha256: up.sha256.clone(),
+            });
+        } else if ours.is_some() && up.sha256.is_some() {
+            out.matched += 1;
+        } else {
+            out.size_only += 1;
+        }
+    }
+    out.not_in_manifest = (upstream.len() as u64).saturating_sub(seen);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, size: u64, sha: Option<&str>) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            size,
+            sha256: sha.map(|s| s.repeat(64)),
+            pieces_root: None,
+            format: None,
+        }
+    }
+
+    fn up(path: &str, size: u64, sha: Option<&str>) -> HfFile {
+        HfFile {
+            path: path.into(),
+            size,
+            sha256: sha.map(|s| s.repeat(64)),
+            git_oid: None,
+        }
+    }
+
+    #[test]
+    fn cross_check_sorts_files_into_outcomes() {
+        let manifest = [
+            entry("model.safetensors", 100, Some("a")),
+            entry("config.json", 10, Some("b")),
+            entry("bad.bin", 50, Some("c")),
+            entry("short.bin", 50, None),
+            entry("gone.bin", 5, Some("d")),
+        ];
+        let upstream = [
+            up("model.safetensors", 100, Some("a")),
+            // Small file kept in git: no SHA-256 upstream.
+            up("config.json", 10, None),
+            up("bad.bin", 50, Some("e")),
+            up("short.bin", 49, None),
+            up("extra.md", 1, None),
+        ];
+        let c = cross_check(&manifest, &upstream);
+        assert_eq!(c.matched, 1);
+        assert_eq!(c.size_only, 1);
+        assert_eq!(
+            c.mismatched
+                .iter()
+                .map(|m| m.path.as_str())
+                .collect::<Vec<_>>(),
+            ["bad.bin", "short.bin"]
+        );
+        assert_eq!(c.missing_upstream, ["gone.bin"]);
+        assert_eq!(c.not_in_manifest, 1);
+        assert!(!c.agrees());
+
+        let c = cross_check(&manifest[..2], &upstream);
+        assert!(c.agrees());
+    }
+
+    #[test]
+    fn link_headers_give_the_next_page() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(
+            reqwest::header::LINK,
+            r#"<https://hf.test/api/models/a/b/tree/main?cursor=xyz>; rel="next""#
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            next_link(&h).as_deref(),
+            Some("https://hf.test/api/models/a/b/tree/main?cursor=xyz")
+        );
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(
+            reqwest::header::LINK,
+            r#"<https://hf.test/x>; rel="prev""#.parse().unwrap(),
+        );
+        assert_eq!(next_link(&h), None);
+    }
+
+    #[test]
+    fn urls_keep_revisions_and_paths_in_their_place() {
+        let c = Client::new("https://hf.test").unwrap();
+        let u = c
+            .api_url(RepoType::Dataset, "o/n", "tree", "refs/convert/parquet")
+            .unwrap();
+        assert_eq!(
+            u.as_str(),
+            "https://hf.test/api/datasets/o/n/tree/refs%2Fconvert%2Fparquet"
+        );
+        let u = c
+            .file_url(RepoType::Model, "o/n", &"a".repeat(40), "sub/dir/f.bin")
+            .unwrap();
+        assert_eq!(
+            u.as_str(),
+            format!(
+                "https://hf.test/o/n/resolve/{}/sub/dir/f.bin",
+                "a".repeat(40)
+            )
+        );
+        let u = c
+            .file_url(RepoType::Dataset, "o/n", "main", "f.parquet")
+            .unwrap();
+        assert_eq!(
+            u.as_str(),
+            "https://hf.test/datasets/o/n/resolve/main/f.parquet"
+        );
+        assert!(c.file_url(RepoType::Model, "o/n", "main", "../x").is_err());
+        assert!(c.api_url(RepoType::Model, "../n", "tree", "main").is_err());
+    }
+}

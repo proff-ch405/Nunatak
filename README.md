@@ -9,7 +9,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 ## Status
 
-Early development. The daemon serves a health check, a placeholder web page and a read-only JSON API. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly into its database. It does not download, seed or archive anything yet.
+Early development. The daemon serves a health check, a placeholder web page and a read-only JSON API. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It does not download, seed or archive anything yet.
 
 ## Planned
 
@@ -102,6 +102,11 @@ Provider settings are optional. These are the defaults:
 enabled = true
 url = "https://openface.co"
 interval_minutes = 60   # at least 10
+
+[pirateface]
+enabled = true
+url = "https://pirateface.co"
+interval_hours = 6      # at least 6, as Pirate Face asks
 ```
 
 ## License

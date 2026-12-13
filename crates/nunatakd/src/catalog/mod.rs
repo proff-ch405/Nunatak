@@ -3,6 +3,7 @@
 //! Each provider adapter turns its own records into [`CatalogItem`]s; the
 //! store writes them to the database the same way for every provider.
 
+pub mod metainfo;
 pub mod query;
 pub mod store;
 
