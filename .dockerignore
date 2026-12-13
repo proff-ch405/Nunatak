@@ -1,0 +1,11 @@
+# Only the files the image build needs are sent to the builder.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!web/
+!branding/
+web/node_modules/
+web/dist/
+web/coverage/
+**/target/
