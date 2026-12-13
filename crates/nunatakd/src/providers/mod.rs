@@ -1,7 +1,10 @@
 //! Provider adapters. Each turns a provider's records into catalog items.
 //! See docs/architecture.md, section 3.
 
+pub mod http;
+pub mod huggingface;
 pub mod openface;
+pub mod pirateface;
 
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};

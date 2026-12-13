@@ -123,6 +123,8 @@ pub trait Provider: Send + Sync {
 - Used for manual adds and as the HTTP fallback for any snapshot whose `repo_id@revision` is known.
 - Tree listing gives the LFS SHA-256 for large files. Small non-LFS files carry only a Git blob SHA-1, so those are hashed on arrival and checked against the Git blob ID.
 - Gated repositories need the user's own token and accepted terms. Unauthenticated by default.
+- **Cross-check.** Before Nunatak trusts another provider's manifest (OpenFace's or Pirate Face's per-file SHA-256), it compares it with Hugging Face's tree at the same commit: same paths, same sizes, and the same SHA-256 wherever Hugging Face has one. A listing that covers part of a snapshot may leave Hugging Face files out; that is not a mismatch. A mismatch or a file missing upstream stops the download until the user decides.
+- **Built so far:** the client (commit resolution, paged tree listing, download URLs, optional token) and the cross-check, tested against a mock server. The acquire pipeline will call them. Hugging Face is not reachable from the cloud sessions this is developed in, so the client has not yet run against the live service **[server test]**.
 
 ### Pirate Face
 
@@ -142,6 +144,8 @@ Pirate Face documents its API for agents and tools in `https://pirateface.co/ski
 **WebSeeds.** Pirate Face's WebSeeds redirect to Hugging Face links that expire after an hour, and libtorrent does not re-request a redirected WebSeed, so large files stall (reported by Flotilla). Nunatak fetches from Hugging Face directly over HTTPS instead (§6).
 
 Adapter rules: the documented cadence with backoff, a generic user agent, a local `.torrent` cache, and treating a listing as gone only after several consecutive refreshes say so. The key is optional and never sent anywhere but Pirate Face.
+
+**Built so far:** the RSS feed every 6 hours (at least), and for each torrent not yet stored, `/api/torrents?repo=` for per-file SHA-256 (trying each quant until one has the feed's info hash) and the `.torrent` for sizes, v2 pieces roots and piece length. Requests for one feed are spaced a second apart, and a rate limit stops the run and is honoured. Known torrents only get their seeder counts updated. Web seeds are removed from stored magnets. Nothing is marked stale from the feed, which lists only recent torrents. Reading `pirateface/magnet-index` needs the torrent engine and comes after it.
 
 **First release** works without a key: catalog, search, download, verify and seed. Models whose licence needs terms accepted are listed as needing a Pirate Face key and skipped. Key support (terms acceptance, then the seeding tracker for points) comes next; submitting torrents comes after that.
 

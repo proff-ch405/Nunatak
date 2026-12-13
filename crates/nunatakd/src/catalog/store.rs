@@ -230,6 +230,118 @@ async fn write_torrent(
     Ok(())
 }
 
+/// Writes one item. `generation` marks it as seen in that sync.
+async fn upsert_item(
+    conn: &mut SqliteConnection,
+    provider_id: i64,
+    item: &CatalogItem,
+    generation: i64,
+    stats: &mut SyncStats,
+) -> Result<(), StoreError> {
+    let existing = sqlx::query(
+        "SELECT snapshot_id, provider_updated_at FROM listing
+         WHERE provider_id = ?1 AND external_id = ?2",
+    )
+    .bind(provider_id)
+    .bind(&item.external_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (snapshot_id, files_changed) = match existing {
+        Some(row) => {
+            let snapshot: Option<i64> = row.get(0);
+            let updated: Option<String> = row.get(1);
+            let snapshot = match snapshot {
+                Some(id) => id,
+                None => find_or_create_snapshot(&mut *conn, item).await?,
+            };
+            let changed = item.provider_updated_at.is_none() || updated != item.provider_updated_at;
+            (snapshot, changed)
+        }
+        None => {
+            stats.new_listings += 1;
+            (find_or_create_snapshot(&mut *conn, item).await?, true)
+        }
+    };
+
+    let whole_size = if item.subset.is_none() {
+        opt_i64(item.size_bytes)?
+    } else {
+        None
+    };
+    sqlx::query(
+        "UPDATE snapshot SET license = coalesce(?2, license),
+             total_size = coalesce(?3, total_size)
+         WHERE id = ?1",
+    )
+    .bind(snapshot_id)
+    .bind(&item.license)
+    .bind(whole_size)
+    .execute(&mut *conn)
+    .await?;
+
+    if files_changed {
+        stats.file_lists_written += 1;
+        for file in &item.files {
+            write_file(&mut *conn, snapshot_id, file).await?;
+            stats.files_written += 1;
+        }
+    }
+
+    let listing_id: i64 = sqlx::query(concat!(
+        "INSERT INTO listing (provider_id, snapshot_id, external_id, tier, health, seeders,
+             leechers, verified_witnesses, security_status, raw_json, subset, size_bytes,
+             file_count, ready, slice_min_seeders, provider_updated_at, seen_generation,
+             stale_count, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0, ",
+        now!(),
+        ")
+         ON CONFLICT (provider_id, external_id) DO UPDATE SET
+             snapshot_id = excluded.snapshot_id,
+             tier = excluded.tier,
+             health = excluded.health,
+             seeders = excluded.seeders,
+             leechers = excluded.leechers,
+             verified_witnesses = excluded.verified_witnesses,
+             security_status = excluded.security_status,
+             raw_json = excluded.raw_json,
+             subset = excluded.subset,
+             size_bytes = excluded.size_bytes,
+             file_count = excluded.file_count,
+             ready = excluded.ready,
+             slice_min_seeders = excluded.slice_min_seeders,
+             provider_updated_at = excluded.provider_updated_at,
+             seen_generation = excluded.seen_generation,
+             stale_count = 0,
+             updated_at = excluded.updated_at
+         RETURNING id"
+    ))
+    .bind(provider_id)
+    .bind(snapshot_id)
+    .bind(&item.external_id)
+    .bind(item.tier)
+    .bind(&item.health)
+    .bind(item.seeders)
+    .bind(item.leechers)
+    .bind(item.verified_witnesses)
+    .bind(&item.security_status)
+    .bind(&item.raw_json)
+    .bind(&item.subset)
+    .bind(opt_i64(item.size_bytes)?)
+    .bind(to_i64(item.files.len() as u64)?)
+    .bind(item.ready)
+    .bind(item.slice_min_seeders)
+    .bind(&item.provider_updated_at)
+    .bind(generation)
+    .fetch_one(&mut *conn)
+    .await?
+    .get(0);
+
+    if let Some(t) = &item.torrent {
+        write_torrent(&mut *conn, listing_id, t).await?;
+    }
+    Ok(())
+}
+
 /// Applies a complete catalog from one provider.
 ///
 /// `items` must be everything the provider currently lists: listings not in
@@ -264,108 +376,7 @@ pub async fn apply_full_sync(
             .get(0);
 
     for item in items {
-        let existing = sqlx::query(
-            "SELECT snapshot_id, provider_updated_at FROM listing
-             WHERE provider_id = ?1 AND external_id = ?2",
-        )
-        .bind(provider_id)
-        .bind(&item.external_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let (snapshot_id, files_changed) = match existing {
-            Some(row) => {
-                let snapshot: Option<i64> = row.get(0);
-                let updated: Option<String> = row.get(1);
-                let snapshot = match snapshot {
-                    Some(id) => id,
-                    None => find_or_create_snapshot(&mut tx, item).await?,
-                };
-                let changed =
-                    item.provider_updated_at.is_none() || updated != item.provider_updated_at;
-                (snapshot, changed)
-            }
-            None => {
-                stats.new_listings += 1;
-                (find_or_create_snapshot(&mut tx, item).await?, true)
-            }
-        };
-
-        let whole_size = if item.subset.is_none() {
-            opt_i64(item.size_bytes)?
-        } else {
-            None
-        };
-        sqlx::query(
-            "UPDATE snapshot SET license = coalesce(?2, license),
-                 total_size = coalesce(?3, total_size)
-             WHERE id = ?1",
-        )
-        .bind(snapshot_id)
-        .bind(&item.license)
-        .bind(whole_size)
-        .execute(&mut *tx)
-        .await?;
-
-        if files_changed {
-            stats.file_lists_written += 1;
-            for file in &item.files {
-                write_file(&mut tx, snapshot_id, file).await?;
-                stats.files_written += 1;
-            }
-        }
-
-        let listing_id: i64 = sqlx::query(concat!(
-            "INSERT INTO listing (provider_id, snapshot_id, external_id, tier, health, seeders,
-                 leechers, verified_witnesses, security_status, raw_json, subset, size_bytes,
-                 file_count, ready, slice_min_seeders, provider_updated_at, seen_generation,
-                 stale_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0, ",
-            now!(),
-            ")
-             ON CONFLICT (provider_id, external_id) DO UPDATE SET
-                 snapshot_id = excluded.snapshot_id,
-                 tier = excluded.tier,
-                 health = excluded.health,
-                 seeders = excluded.seeders,
-                 leechers = excluded.leechers,
-                 verified_witnesses = excluded.verified_witnesses,
-                 security_status = excluded.security_status,
-                 raw_json = excluded.raw_json,
-                 subset = excluded.subset,
-                 size_bytes = excluded.size_bytes,
-                 file_count = excluded.file_count,
-                 ready = excluded.ready,
-                 slice_min_seeders = excluded.slice_min_seeders,
-                 provider_updated_at = excluded.provider_updated_at,
-                 seen_generation = excluded.seen_generation,
-                 stale_count = 0,
-                 updated_at = excluded.updated_at
-             RETURNING id"
-        ))
-        .bind(provider_id)
-        .bind(snapshot_id)
-        .bind(&item.external_id)
-        .bind(item.tier)
-        .bind(&item.health)
-        .bind(item.seeders)
-        .bind(item.leechers)
-        .bind(item.verified_witnesses)
-        .bind(&item.security_status)
-        .bind(&item.raw_json)
-        .bind(&item.subset)
-        .bind(opt_i64(item.size_bytes)?)
-        .bind(to_i64(item.files.len() as u64)?)
-        .bind(item.ready)
-        .bind(item.slice_min_seeders)
-        .bind(&item.provider_updated_at)
-        .bind(generation)
-        .fetch_one(&mut *tx)
-        .await?
-        .get(0);
-
-        if let Some(t) = &item.torrent {
-            write_torrent(&mut tx, listing_id, t).await?;
-        }
+        upsert_item(&mut tx, provider_id, item, generation, &mut stats).await?;
     }
 
     // Guard against a truncated answer marking most of the catalog stale.
@@ -394,6 +405,60 @@ pub async fn apply_full_sync(
     .await?;
     tx.commit().await?;
     Ok(stats)
+}
+
+/// Adds or updates some of a provider's listings, from a source that is not
+/// a complete catalog (a feed of recent items, for example). Nothing is
+/// marked stale.
+pub async fn apply_listings(
+    pool: &SqlitePool,
+    provider_id: i64,
+    items: &[CatalogItem],
+) -> Result<SyncStats, StoreError> {
+    let mut stats = SyncStats {
+        items: items.len() as u64,
+        ..SyncStats::default()
+    };
+    let mut tx = pool.begin().await?;
+    let generation: i64 = sqlx::query("SELECT sync_generation FROM provider WHERE id = ?1")
+        .bind(provider_id)
+        .fetch_one(&mut *tx)
+        .await?
+        .get(0);
+    for item in items {
+        upsert_item(&mut tx, provider_id, item, generation, &mut stats).await?;
+    }
+    tx.commit().await?;
+    Ok(stats)
+}
+
+/// Updates the swarm counts of a listing that is already stored. Returns
+/// false if there is no such listing.
+pub async fn update_swarm(
+    pool: &SqlitePool,
+    provider_id: i64,
+    external_id: &str,
+    seeders: Option<i64>,
+    leechers: Option<i64>,
+) -> Result<bool, StoreError> {
+    let done = sqlx::query(concat!(
+        "UPDATE listing SET seeders = coalesce(?3, seeders), leechers = coalesce(?4, leechers),
+             stale_count = 0, updated_at = ",
+        now!(),
+        " WHERE provider_id = ?1 AND external_id = ?2"
+    ))
+    .bind(provider_id)
+    .bind(external_id)
+    .bind(seeders)
+    .bind(leechers)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Records a successful sync of a source that is not a complete catalog.
+pub async fn record_synced(pool: &SqlitePool, provider_id: i64) -> Result<(), StoreError> {
+    record_unchanged(pool, provider_id).await
 }
 
 #[cfg(test)]
@@ -553,5 +618,32 @@ mod tests {
         .unwrap()
         .get(0);
         assert_eq!(sha, "3".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn partial_updates_never_mark_anything_stale() {
+        let pool = db::open_in_memory().await.unwrap();
+        let p = ensure_provider(&pool, "test", "test").await.unwrap();
+        let a = item("a", "o/one", &[("x.bin", "1")]);
+        let b = item("b", "o/two", &[("y.bin", "2")]);
+        apply_listings(&pool, p, std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        let s = apply_listings(&pool, p, std::slice::from_ref(&b))
+            .await
+            .unwrap();
+        assert_eq!(s.new_listings, 1);
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM listing WHERE stale_count = 0").await,
+            2
+        );
+
+        assert!(update_swarm(&pool, p, "a", Some(7), None).await.unwrap());
+        assert!(!update_swarm(&pool, p, "zzz", Some(1), None).await.unwrap());
+        assert_eq!(
+            count(&pool, "SELECT seeders FROM listing WHERE external_id = 'a'").await,
+            7
+        );
+        assert_eq!(count(&pool, "SELECT count(*) FROM snapshot_file").await, 2);
     }
 }

@@ -22,6 +22,11 @@
 //! url = "https://openface.co"
 //! interval_minutes = 60
 //!
+//! [pirateface]        # optional; these are the defaults
+//! enabled = true
+//! url = "https://pirateface.co"
+//! interval_hours = 6
+//!
 //! [engine]            # optional; see `engine::Settings` for every key
 //! listen_port = 6881
 //! ```
@@ -32,7 +37,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::engine;
-use crate::providers::openface;
+use crate::providers::{openface, pirateface};
 use crate::storage::{self, VolumeSpec};
 
 /// Environment variable holding the address the HTTP server binds to.
@@ -137,6 +142,8 @@ pub struct FileConfig {
     pub volumes: Vec<VolumeSpec>,
     #[serde(default)]
     pub openface: openface::Settings,
+    #[serde(default)]
+    pub pirateface: pirateface::Settings,
     #[serde(default)]
     pub engine: engine::Settings,
 }
@@ -269,6 +276,16 @@ mod tests {
         assert_eq!(file.openface.url, openface::DEFAULT_URL);
         // Intervals below ten minutes are raised to ten.
         assert_eq!(file.openface.interval().as_secs(), 600);
+    }
+
+    #[test]
+    fn pirateface_settings_parse() {
+        let file = parse_file(Path::new("t.toml"), "[pirateface]\ninterval_hours = 1\n").unwrap();
+        assert!(file.pirateface.enabled);
+        // Pirate Face asks tools to check no more than every six hours.
+        assert_eq!(file.pirateface.interval().as_secs(), 6 * 3600);
+        let file = load_file(Path::new("/nonexistent/nunatak.toml")).unwrap();
+        assert_eq!(file.pirateface, pirateface::Settings::default());
     }
 
     #[test]
