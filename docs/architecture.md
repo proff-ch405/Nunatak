@@ -330,9 +330,11 @@ JSON over HTTP under `/api/v1`, served by axum. The admin is authenticated by a 
 - `GET /settings`, `PUT /settings`, `GET /audit`
 
 ### Client downloads
-- `POST /downloads/tokens` creates an expiring token scoped to a snapshot and optional path prefix. Only a hash of the token is stored.
-- `GET /dl/{token}/{path}` serves one file with `Range`, `ETag` and `Last-Modified`, so browsers and `curl -C -` can resume.
-- `GET /dl/{token}/manifest.txt` lists every file URL in scope, for `aria2c -i` or `wget -i`. For multi-file trees this is the recommended path; a browser cannot resume a streamed archive.
+- **Built (first cut):** tokens are scoped to one held torrent and an optional folder, because a torrent is what Nunatak holds on disk; a snapshot split into parts needs one token per part for now.
+- `POST /downloads/tokens` creates an expiring token (default a week, at most a year). Only a hash of the token is stored. `GET /downloads/tokens` lists them, `DELETE /downloads/tokens/{id}` revokes one, and `GET /torrents/{id}/files` lists what a token could serve.
+- `GET /dl/{token}/files/{path}` serves one file with `Range`, `ETag` and `Last-Modified` (tower-http's `ServeFile`), so browsers and `curl -C -` can resume. The path is looked up in the database, never joined onto a directory. Only a seeding torrent's files are served.
+- `GET /dl/{token}/manifest.txt` lists every file URL in scope in aria2c's input format, with `out=` for the folder layout and `checksum=sha-256=` where the hash is known; `wget -i` reads the URLs. For multi-file trees this is the recommended path; a browser cannot resume a streamed archive. URLs are built from `X-Forwarded-Host`/`Host` and `X-Forwarded-Proto`.
+- Not built yet: the ZIP stream and the bandwidth cap below.
 - `GET /dl/{token}.zip` streams an uncompressed ZIP for small selections, with a size cap.
 - Files are read with ranged I/O; nothing is buffered in memory. Downloads have their own bandwidth cap so they do not starve seeding.
 

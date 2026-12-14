@@ -23,6 +23,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "run
 thiserror = "2.0.21"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync"] }
 toml = "1.2.3"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

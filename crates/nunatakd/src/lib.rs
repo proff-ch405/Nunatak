@@ -4,6 +4,7 @@ pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod db;
+pub mod downloads;
 pub mod engine;
 pub mod jobs;
 pub mod planner;
@@ -374,11 +375,13 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
         .route("/torrents/{id}", axum::routing::delete(remove_torrent))
+        .route("/torrents/{id}/files", get(downloads::torrent_files))
         .route("/plan", get(get_plan).post(run_plan))
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/retry", post(retry_job))
+        .nest("/downloads", downloads::admin_routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,
@@ -388,6 +391,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/api/v1", api)
+        .nest("/dl", downloads::public_routes())
         .with_state(state)
         .fallback_service(static_files)
         .layer(TraceLayer::new_for_http())

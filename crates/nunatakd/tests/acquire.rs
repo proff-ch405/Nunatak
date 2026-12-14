@@ -1039,3 +1039,155 @@ async fn a_file_from_hugging_face_that_does_not_match_fails() {
     assert_eq!(job.state, "failed");
     assert!(job.error.unwrap().contains("SHA-256"));
 }
+
+// Client downloads
+
+#[tokio::test]
+async fn download_tokens_serve_files_with_ranges_until_revoked() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let torrent_id = scalar(&s.state, "SELECT torrent_id FROM placement").await;
+
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "x").unwrap();
+    let session = nunatakd::auth::create_session(&s.state.pool).await.unwrap();
+    let app = nunatakd::router(web.path(), s.state.clone());
+    let admin = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                "cookie",
+                format!("{}={}", nunatakd::auth::SESSION_COOKIE, session.token),
+            )
+            .header("x-csrf-token", &session.csrf_token)
+            .header("content-type", "application/json");
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        app.clone().oneshot(req.body(body).unwrap())
+    };
+    let public = |uri: &str, range: Option<&str>| {
+        let mut req = Request::builder().uri(uri).header("host", "nas.example");
+        if let Some(r) = range {
+            req = req.header("range", r);
+        }
+        app.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    let bytes = |r: axum::response::Response| async move {
+        r.into_body().collect().await.unwrap().to_bytes().to_vec()
+    };
+
+    // Not for anonymous callers.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/downloads/tokens")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = admin(
+        "POST",
+        "/api/v1/downloads/tokens",
+        Some(serde_json::json!({"torrent_id": torrent_id, "prefix": "../x"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = admin(
+        "POST",
+        "/api/v1/downloads/tokens",
+        Some(serde_json::json!({"torrent_id": torrent_id, "expires_hours": 2})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let created: serde_json::Value = serde_json::from_slice(&bytes(r).await).unwrap();
+    assert_eq!(created["files"], 2);
+    assert_eq!(created["bytes"], 5008);
+    let token = created["token"].as_str().unwrap().to_owned();
+    // Only a hash is stored.
+    let stored: String = sqlx::query_scalar("SELECT token_hash FROM download_token")
+        .fetch_one(&s.state.pool)
+        .await
+        .unwrap();
+    assert_ne!(stored, token);
+
+    let r = public(&format!("/dl/{token}/manifest.txt"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let manifest = String::from_utf8(bytes(r).await).unwrap();
+    assert!(
+        manifest.contains(&format!(
+            "http://nas.example/dl/{token}/files/weights.bin\n  out=weights.bin\n  checksum=sha-256={}",
+            sha(&[7u8; 5000])
+        )),
+        "{manifest}"
+    );
+
+    let url = format!("/dl/{token}/files/weights.bin");
+    let r = public(&url, None).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.headers().contains_key("etag"));
+    assert!(
+        r.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("weights.bin")
+    );
+    assert_eq!(bytes(r).await, vec![7u8; 5000]);
+    let r = public(&url, Some("bytes=4990-")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes(r).await.len(), 10);
+
+    let r = public(&format!("/dl/{token}/files/../../etc/passwd"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = public(&format!("/dl/{}/manifest.txt", "0".repeat(64)), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // A folder-scoped token sees only that folder.
+    let r = admin(
+        "POST",
+        "/api/v1/downloads/tokens",
+        Some(serde_json::json!({"torrent_id": torrent_id, "prefix": "onnx"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "no files in that folder");
+
+    let r = admin("GET", &format!("/api/v1/torrents/{torrent_id}/files"), None)
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&bytes(r).await).unwrap();
+    assert_eq!(listed[1]["path"], "weights.bin");
+    assert_eq!(listed[1]["size"], 5000);
+
+    let r = admin("GET", "/api/v1/downloads/tokens", None)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&bytes(r).await).unwrap();
+    assert_eq!(list[0]["active"], true);
+    assert_eq!(list[0]["label"], format!("org/model@{}", "a".repeat(40)));
+    assert!(list[0].get("token").is_none());
+
+    let id = created["id"].as_i64().unwrap();
+    let r = admin("DELETE", &format!("/api/v1/downloads/tokens/{id}"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let r = public(&url, None).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}

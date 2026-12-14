@@ -636,11 +636,12 @@ async fn verify(
         let expected = expected_file(&state.pool, target.snapshot_id, &file.path).await?;
         let blob_id = expected.as_ref().and_then(|e| e.blob_id);
         sqlx::query(
-            "INSERT INTO torrent_file (torrent_id, file_index, path, size, blob_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO torrent_file (torrent_id, file_index, path, size, blob_id, disk_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (torrent_id, file_index) DO UPDATE SET
                  path = excluded.path, size = excluded.size,
-                 blob_id = coalesce(excluded.blob_id, torrent_file.blob_id)",
+                 blob_id = coalesce(excluded.blob_id, torrent_file.blob_id),
+                 disk_path = excluded.disk_path",
         )
         .bind(target.torrent_id)
         .bind(i64::from(file.index))
@@ -651,6 +652,7 @@ async fn verify(
         )
         .bind(i64::try_from(file.size).unwrap_or(i64::MAX))
         .bind(blob_id)
+        .bind(&file.path)
         .execute(&state.pool)
         .await?;
 

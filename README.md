@@ -11,7 +11,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 Early development. The daemon serves a health check, a placeholder web page and a JSON API behind an admin login. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits.
 
-A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. When a torrent makes no progress for 30 minutes, Nunatak fetches its files from Hugging Face over HTTPS at the pinned commit, checks them against the provider's SHA-256 and seeds them. There is no download UI yet, and a model larger than the download volume downloads straight onto the archive volume instead of in batches.
+A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. When a torrent makes no progress for 30 minutes, Nunatak fetches its files from Hugging Face over HTTPS at the pinned commit, checks them against the provider's SHA-256 and seeds them. Files can be fetched to your own computer with expiring download links (see below). There is no web UI for this yet, and a model larger than the download volume downloads straight onto the archive volume instead of in batches.
 
 ## Planned
 
@@ -184,6 +184,24 @@ stall_minutes = 30            # no progress for this long counts as stalled
 Gated repositories need you to accept their terms on the Hugging Face website first; Nunatak never does it for you. Then set the environment variable `HF_TOKEN` to an access token from your Hugging Face account. Without it, a stalled download of a gated repository fails and says so.
 
 Downloads the planner starts can be removed by it later. Downloads you start by hand with `/api/v1/acquire` are kept until you remove them with `DELETE /api/v1/torrents/{id}`.
+
+## Downloading to your own computer
+
+A download link gives anyone who has it access to the files of one torrent Nunatak holds, or one folder inside it, until it expires. No login is needed to use it, so treat it like a password. Create one with the admin API:
+
+```sh
+POST /api/v1/downloads/tokens
+{"torrent_id": 3, "prefix": "onnx", "expires_hours": 48}
+```
+
+`prefix` is optional (default: every file) and `expires_hours` defaults to 168 (a week). The answer holds the token once; only a hash of it is stored. `GET /api/v1/torrents/{id}/files` lists what a link could serve, `GET /api/v1/downloads/tokens` lists links, and `DELETE /api/v1/downloads/tokens/{id}` revokes one.
+
+With a token:
+
+- `/dl/<token>/manifest.txt` lists every file. `aria2c -i manifest.txt` fetches them all, keeps the folder layout, resumes, and checks each file's SHA-256. `wget -i` also works, without the layout or checks.
+- `/dl/<token>/files/<path>` is one file. Browsers and `curl -C -` can resume it.
+
+The links in the manifest use the address you reached Nunatak on. Behind a reverse proxy, have it pass `X-Forwarded-Host` and `X-Forwarded-Proto`.
 
 ## License
 
