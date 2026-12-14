@@ -65,7 +65,7 @@ pub enum Mode {
 /// [planner.weights]               # optional; each replaces the strategy's value
 /// tier = 2.0
 /// ```
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub mode: Mode,
@@ -158,9 +158,23 @@ pub async fn volumes(state: &AppState) -> Result<Vec<VolumeState>, ledger::Ledge
         .collect())
 }
 
+/// SQL for a listing's intents as a comma-separated list, with `l` the
+/// listing and `s` its snapshot. A followed repository makes every one of
+/// its revisions followed.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! intents_sql {
+    () => {
+        "coalesce((SELECT group_concat(i.kind) FROM intent i
+                     WHERE i.snapshot_id = l.snapshot_id), '')
+         || CASE WHEN EXISTS (SELECT 1 FROM follow fw WHERE fw.repo_type = s.repo_type
+                              AND fw.repo_id = s.repo_id) THEN ',follow' ELSE '' END"
+    };
+}
+
 /// Every current, ready listing with a torrent.
 pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "SELECT p.name, l.external_id, s.repo_id, l.subset,
                 coalesce(l.size_bytes,
                          (SELECT sum(f.size) FROM snapshot_file f WHERE f.snapshot_id = l.snapshot_id)),
@@ -171,14 +185,16 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error
                         AND j.state IN ('queued', 'running'))
                 OR EXISTS (SELECT 1 FROM placement pl WHERE pl.torrent_id = t.id
                            AND pl.engine_state IS NOT 'seeding'),
-                (SELECT group_concat(i.kind) FROM intent i WHERE i.snapshot_id = l.snapshot_id)
+                ",
+        crate::intents_sql!(),
+        "
          FROM listing l
          JOIN provider p ON p.id = l.provider_id
          JOIN snapshot s ON s.id = l.snapshot_id
          JOIN torrent t ON t.id = (SELECT max(t2.id) FROM torrent t2
                                    WHERE t2.listing_id = l.id AND t2.superseded_by IS NULL)
-         WHERE l.ready = 1 AND l.stale_count = 0 AND p.enabled = 1",
-    )
+         WHERE l.ready = 1 AND l.stale_count = 0 AND p.enabled = 1"
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -214,6 +230,58 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error
             }
         })
         .collect())
+}
+
+/// The newest revision of each repository followed with `auto_fetch`, one
+/// listing per part (the best-seeded), skipping parts already held, being
+/// fetched, cancelled, or failed in the last day.
+async fn followed_fetches(
+    pool: &SqlitePool,
+    settings: &Settings,
+) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT p.name, l.external_id, s.repo_id, coalesce(l.subset, ''), l.security_status
+         FROM follow fw
+         JOIN snapshot s ON s.id = (
+             SELECT s2.id FROM snapshot s2
+             WHERE s2.repo_type = fw.repo_type AND s2.repo_id = fw.repo_id
+               AND s2.revision IS NOT NULL
+               AND EXISTS (SELECT 1 FROM listing l2 JOIN torrent t2 ON t2.listing_id = l2.id
+                           WHERE l2.snapshot_id = s2.id AND l2.ready = 1 AND l2.stale_count = 0)
+             ORDER BY s2.first_seen_at DESC, s2.id DESC LIMIT 1)
+         JOIN listing l ON l.snapshot_id = s.id AND l.ready = 1 AND l.stale_count = 0
+         JOIN provider p ON p.id = l.provider_id AND p.enabled = 1
+         WHERE fw.auto_fetch = 1
+           AND EXISTS (SELECT 1 FROM torrent t WHERE t.listing_id = l.id
+                       AND t.superseded_by IS NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM listing lx JOIN torrent tx ON tx.listing_id = lx.id
+               WHERE lx.snapshot_id = s.id
+                 AND coalesce(lx.subset, '') = coalesce(l.subset, '')
+                 AND (EXISTS (SELECT 1 FROM placement px WHERE px.torrent_id = tx.id)
+                      OR EXISTS (SELECT 1 FROM job jx WHERE jx.torrent_id = tx.id
+                                 AND (jx.state IN ('queued', 'running', 'cancelled')
+                                      OR (jx.state = 'failed'
+                                          AND jx.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ',
+                                                                       'now', '-1 day'))))))
+         ORDER BY s.repo_id, coalesce(l.subset, ''), coalesce(l.seeders, -1) DESC, l.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for r in rows {
+        let repo_id: String = r.get(2);
+        let subset: String = r.get(3);
+        let security: Option<String> = r.get(4);
+        if security.is_some_and(|s| !settings.allowed_security.contains(&s)) {
+            continue;
+        }
+        if seen.insert((repo_id.clone(), subset)) {
+            out.push((r.get(0), r.get(1), repo_id));
+        }
+    }
+    Ok(out)
 }
 
 /// An action the planner took or would take.
@@ -258,7 +326,12 @@ pub struct Report {
 
 /// The planner's settings and its latest report.
 pub struct Planner {
-    pub settings: Settings,
+    /// The settings in use: the config file's, or those saved from the web UI.
+    settings: std::sync::RwLock<Settings>,
+    /// The config file's settings, restored by a reset.
+    file: Settings,
+    /// Whether the settings in use were saved from the web UI.
+    saved: std::sync::atomic::AtomicBool,
     report: RwLock<Option<Report>>,
     running: Mutex<()>,
 }
@@ -266,10 +339,39 @@ pub struct Planner {
 impl Planner {
     pub fn new(settings: Settings) -> Self {
         Self {
-            settings,
+            settings: std::sync::RwLock::new(settings.clone()),
+            file: settings,
+            saved: std::sync::atomic::AtomicBool::new(false),
             report: RwLock::new(None),
             running: Mutex::new(()),
         }
+    }
+
+    /// The settings in use now.
+    pub fn settings(&self) -> Settings {
+        self.settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The config file's settings.
+    pub fn file_settings(&self) -> &Settings {
+        &self.file
+    }
+
+    /// Whether the settings in use were saved from the web UI.
+    pub fn is_saved(&self) -> bool {
+        self.saved.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn put(&self, settings: Settings, saved: bool) {
+        *self
+            .settings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
+        self.saved
+            .store(saved, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub async fn report(&self) -> Option<Report> {
@@ -283,9 +385,85 @@ impl Default for Planner {
     }
 }
 
+/// Key of the planner's section in the `setting` table.
+const SETTING_KEY: &str = "planner";
+
+/// Applies settings saved from the web UI, if any. A saved value that no
+/// longer parses or validates is ignored with a warning.
+pub async fn load_saved(state: &AppState) -> Result<(), sqlx::Error> {
+    let text: Option<String> = sqlx::query_scalar("SELECT value_json FROM setting WHERE key = ?1")
+        .bind(SETTING_KEY)
+        .fetch_optional(&state.pool)
+        .await?;
+    let Some(text) = text else { return Ok(()) };
+    match serde_json::from_str::<Settings>(&text)
+        .map_err(|e| e.to_string())
+        .and_then(|s| s.validate().map(|()| s))
+    {
+        Ok(settings) => {
+            tracing::info!("planner settings saved in the web UI replace the config file's");
+            state.planner.put(settings, true);
+        }
+        Err(e) => tracing::warn!("ignoring saved planner settings: {e}"),
+    }
+    Ok(())
+}
+
+/// Checks, saves and applies new settings. They take effect at the next plan.
+pub async fn save(state: &AppState, settings: Settings) -> Result<(), SettingsError> {
+    settings.validate().map_err(SettingsError::Invalid)?;
+    let json =
+        serde_json::to_string(&settings).map_err(|e| SettingsError::Invalid(e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO setting (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+    )
+    .bind(SETTING_KEY)
+    .bind(&json)
+    .execute(&state.pool)
+    .await?;
+    crate::jobs::audit_as(
+        &state.pool,
+        "admin",
+        "settings.planner",
+        SETTING_KEY,
+        serde_json::from_str(&json).unwrap_or_default(),
+    )
+    .await?;
+    state.planner.put(settings, true);
+    Ok(())
+}
+
+/// Goes back to the config file's settings.
+pub async fn reset(state: &AppState) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM setting WHERE key = ?1")
+        .bind(SETTING_KEY)
+        .execute(&state.pool)
+        .await?;
+    crate::jobs::audit_as(
+        &state.pool,
+        "admin",
+        "settings.planner.reset",
+        SETTING_KEY,
+        serde_json::Value::Null,
+    )
+    .await?;
+    state.planner.put(state.planner.file.clone(), false);
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {
-    #[error("the planner is turned off in the config file")]
+    #[error("the planner is turned off")]
     Off,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
@@ -296,7 +474,7 @@ pub enum PlanError {
 /// Works out a plan and, in `on` mode, carries it out.
 pub async fn run_once(state: &AppState) -> Result<Report, PlanError> {
     let planner = &state.planner;
-    let settings = &planner.settings;
+    let settings = &planner.settings();
     if settings.mode == Mode::Off {
         return Err(PlanError::Off);
     }
@@ -310,15 +488,58 @@ pub async fn run_once(state: &AppState) -> Result<Report, PlanError> {
     .bind(acquire::KIND)
     .fetch_one(&state.pool)
     .await?;
-    let slots = settings
+    let mut slots = settings
         .max_active_downloads
         .saturating_sub(u32::try_from(active).unwrap_or(u32::MAX));
+
+    // New revisions of repositories followed with auto_fetch come first.
+    // The admin asked for them, so they are fetched in dry-run mode too.
+    let mut actions = Vec::new();
+    for (provider, external_id, repo_id) in followed_fetches(&state.pool, settings).await? {
+        if slots == 0 {
+            break;
+        }
+        let mut action = Action {
+            kind: "fetch",
+            provider: Some(provider.clone()),
+            external_id: Some(external_id.clone()),
+            repo_id: Some(repo_id),
+            torrent_id: None,
+            size: None,
+            volume: None,
+            score: Breakdown::default(),
+            reason: Some("followed"),
+            job_id: None,
+            done: false,
+            error: None,
+        };
+        let req = AcquireRequest {
+            provider: provider.clone(),
+            external_id: external_id.clone(),
+        };
+        match acquire::create(state, &req, Origin::Planner).await {
+            Ok(job) => {
+                action.job_id = Some(job.id);
+                action.done = true;
+                slots -= 1;
+            }
+            Err(e) => action.error = Some(e.to_string()),
+        }
+        crate::jobs::audit(
+            &state.pool,
+            "plan.fetch_followed",
+            &format!("{provider}/{external_id}"),
+            serde_json::json!({ "job": action.job_id, "error": action.error }),
+        )
+        .await?;
+        actions.push(action);
+    }
+
     let candidates = candidates(&state.pool).await?;
     let held = cleanup::held(&state.pool).await?;
     let count = candidates.len();
     let plan = decide::decide(candidates, held, volumes.clone(), slots, settings);
 
-    let mut actions = Vec::new();
     // Removals first, so the space is free before downloads reserve it.
     for h in plan.removals() {
         let reason = match h.decision {
@@ -444,20 +665,21 @@ pub async fn run_once(state: &AppState) -> Result<Report, PlanError> {
     Ok(report)
 }
 
-/// Plans on the configured interval until the daemon stops.
+/// Plans on the configured interval until the daemon stops. The settings
+/// are read again before each plan, so changes from the web UI apply
+/// without a restart; while the planner is off it checks once a minute.
 pub async fn run(state: AppState) {
-    let settings = state.planner.settings.clone();
-    if settings.mode == Mode::Off {
-        tracing::info!("the planner is turned off in the config file");
-        return;
-    }
     tokio::time::sleep(FIRST_RUN_DELAY).await;
-    let interval = Duration::from_secs(settings.interval_minutes * 60);
     loop {
+        let settings = state.planner.settings();
+        if settings.mode == Mode::Off {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            continue;
+        }
         if let Err(e) = run_once(&state).await {
             tracing::error!("planning failed: {e}");
         }
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(Duration::from_secs(settings.interval_minutes * 60)).await;
     }
 }
 

@@ -122,6 +122,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     nunatakd::jobs::acquire::spawn_reconciler(&state);
+    nunatakd::planner::load_saved(&state)
+        .await
+        .map_err(|e| format!("cannot read saved settings: {e}"))?;
     tokio::spawn({
         let state = state.clone();
         async move {

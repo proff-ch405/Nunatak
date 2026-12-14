@@ -12,22 +12,24 @@ use crate::storage::ledger;
 
 /// Every torrent Nunatak holds and seeds, with what scoring needs.
 pub async fn held(pool: &SqlitePool) -> Result<Vec<HeldItem>, sqlx::Error> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "SELECT p.torrent_id, pr.name, l.external_id, s.repo_id, v.name,
                 (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = t.id),
                 l.id IS NULL OR l.stale_count > 0 OR t.superseded_by IS NOT NULL,
                 EXISTS (SELECT 1 FROM job j WHERE j.torrent_id = t.id
                         AND j.state IN ('queued', 'running')),
                 l.tier, l.seeders, l.slice_min_seeders,
-                (SELECT group_concat(i.kind) FROM intent i WHERE i.snapshot_id = l.snapshot_id)
+                ",
+        crate::intents_sql!(),
+        "
          FROM placement p
          JOIN torrent t ON t.id = p.torrent_id
          JOIN volume v ON v.id = p.volume_id
          LEFT JOIN listing l ON l.id = t.listing_id
          LEFT JOIN provider pr ON pr.id = l.provider_id
          LEFT JOIN snapshot s ON s.id = l.snapshot_id
-         WHERE p.engine_state = 'seeding'",
-    )
+         WHERE p.engine_state = 'seeding'"
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows

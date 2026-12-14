@@ -138,16 +138,29 @@ pub async fn list(pool: &SqlitePool, query: &JobQuery) -> Result<Vec<Job>, JobEr
     Ok(rows.iter().map(job_from_row).collect())
 }
 
-/// Records an action in the audit log.
+/// Records an action the daemon took in the audit log.
 pub async fn audit(
     pool: &SqlitePool,
     action: &str,
     target: &str,
     detail: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
+    audit_as(pool, "nunatakd", action, target, detail).await
+}
+
+/// Records an action in the audit log. `actor` is "admin" for what the
+/// admin did through the API, "nunatakd" for what the daemon did itself.
+pub async fn audit_as(
+    pool: &SqlitePool,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO audit_log (actor, action, target, detail_json) VALUES ('nunatakd', ?1, ?2, ?3)",
+        "INSERT INTO audit_log (actor, action, target, detail_json) VALUES (?1, ?2, ?3, ?4)",
     )
+    .bind(actor)
     .bind(action)
     .bind(target)
     .bind(detail.to_string())
