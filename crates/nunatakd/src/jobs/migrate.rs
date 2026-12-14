@@ -346,6 +346,7 @@ async fn copy(
         .fetch_optional(&state.pool)
         .await?;
         let zero_copy = progress.zero_copy;
+        let started = std::time::Instant::now();
         let permit = state
             .jobs
             .hashers
@@ -385,6 +386,16 @@ async fn copy(
         .map_err(|e| StepError::Retry(format!("copy task failed: {e}")))?;
         drop(permit);
         let len = result.map_err(StepError::Fail)?;
+        if !zero_copy {
+            // Copy and read-back together: the rate the archive drains at.
+            crate::storage::pressure::record_write_rate(
+                &state.pool,
+                &to,
+                len,
+                started.elapsed().as_secs_f64(),
+            )
+            .await?;
+        }
         progress.bytes_done += len;
         progress.files_done += 1;
         if !save_progress(&state.pool, id, progress).await? {

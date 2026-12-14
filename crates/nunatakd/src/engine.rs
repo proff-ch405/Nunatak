@@ -357,6 +357,9 @@ impl Supervisor {
 pub struct Live {
     pub port: Option<u16>,
     pub hold: bool,
+    /// A lower download rate than the config file's, bytes per second,
+    /// while the archive is behind.
+    pub download_limit: Option<u64>,
 }
 
 /// Changes the engine's listen port or holds its torrents while it runs,
@@ -394,6 +397,15 @@ impl PortControl {
 
     pub fn held(&self) -> bool {
         self.0.borrow().hold
+    }
+
+    /// Holds downloads to `limit` bytes per second, or lifts that with None.
+    pub fn set_download_limit(&self, limit: Option<u64>) {
+        self.0.send_if_modified(|l| {
+            let changed = l.download_limit != limit;
+            l.download_limit = limit;
+            changed
+        });
     }
 }
 
@@ -472,6 +484,12 @@ async fn supervise(
             None => settings.clone(),
         };
         s.hold = live.hold;
+        if let Some(limit) = live.download_limit {
+            s.download_rate_limit = match s.download_rate_limit {
+                0 => limit,
+                configured => configured.min(limit),
+            };
+        }
         s
     };
     let Some(binary) = find_binary(settings.binary.as_deref()) else {

@@ -20,6 +20,8 @@ export interface Volume {
 export interface Storage {
   configured: boolean;
   volumes: Volume[];
+  /** Download volumes held back while the archive catches up. */
+  pressure?: { volumes: string[]; download_limit: number | null };
 }
 
 export interface EngineStatus {

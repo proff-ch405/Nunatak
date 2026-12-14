@@ -1644,3 +1644,43 @@ async fn a_hugging_face_repository_is_downloaded_made_into_a_torrent_and_seeded(
         Err(nunatakd::jobs::hfadd::HfAddError::Held)
     ));
 }
+
+// Backpressure
+
+#[tokio::test]
+async fn a_full_download_volume_holds_new_downloads_until_the_archive_catches_up() {
+    use nunatakd::storage::{ledger, pressure};
+    let s = setup_with(100_000, Some(1_000_000), content(), &listed_ok()).await;
+    let settings = pressure::Settings::default();
+    // The download volume is 90% full of data waiting to move.
+    ledger::record_usage(&s.state.pool, "main", 90_000)
+        .await
+        .unwrap();
+    pressure::check_once(&s.state, &settings).await.unwrap();
+    assert_eq!(s.state.pressure.borrow().volumes, vec!["main"]);
+
+    let id = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap()
+        .id;
+    let mut note = String::new();
+    for _ in 0..200 {
+        let job = jobs::get(&s.state.pool, id).await.unwrap();
+        if let Some(e) = job.error {
+            note = e;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(note.contains("waiting for migrations"), "{note}");
+    assert!(s.engine.adds.lock().unwrap().is_empty());
+
+    // Migrations freed the space: below the low-water mark, work resumes.
+    ledger::record_usage(&s.state.pool, "main", 10_000)
+        .await
+        .unwrap();
+    pressure::check_once(&s.state, &settings).await.unwrap();
+    assert!(s.state.pressure.borrow().volumes.is_empty());
+    let job = settle(&s.state, id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+}

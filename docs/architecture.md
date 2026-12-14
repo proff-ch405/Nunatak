@@ -277,7 +277,7 @@ Skipped entirely when one volume has both roles.
 Copy throughput and memory are bounded: fixed-size buffers and configurable concurrency per volume pair (default: one large file at a time, which suits most storage).
 
 ### Rolling migration (snapshots larger than the download volume)
-**Not built yet.** For now a torrent larger than every download volume's whole budget downloads straight onto an archive volume.
+**Not built yet.** For now a torrent larger than every download volume's whole budget downloads straight onto an archive volume. Deferred on purpose: per-file relocation relies on how libtorrent's `rename_file` behaves across filesystems (it moves the file itself, copying when a rename fails), which has to be measured on the server over NFS before Nunatak builds on it. The plan below stands.
 
 The download volume only has to hold data in flight, not whole models. When a snapshot is larger than its free budget, it is fetched in batches of files:
 
@@ -294,7 +294,9 @@ If an archive volume accepts data more slowly than downloads arrive, the downloa
 - **High-water mark** (default 80%): no new files are selected, and active downloads are limited to the measured migration rate.
 - **Low-water mark** (default 60%): normal selection resumes.
 
-When the archive keeps up, or there is only one volume, this never triggers. Read-back verification after each copy doubles archive I/O. It is on by default, because it is the only proof the archive copy is correct before the original is deleted, and can be deferred to the periodic re-verify for users who accept that risk.
+When the archive keeps up, or there is only one volume, this never triggers.
+
+**Built (first cut):** `[backpressure] high_water_percent` (80) and `low_water_percent` (60), checked every 30 seconds for each download-only volume when an archive-only volume exists. A volume under pressure takes no new downloads (an acquire waits with "waiting for migrations to free space"; the planner starts none while every download volume is under pressure), and the engine's download rate is held to the fastest archive volume's measured rate, at least 1 MB/s. The rate is a moving average of migration copies (copy plus read-back) of files of 1 MiB or more, stored in `volume.write_bps`. Overview says when it is on. **[server test]** Read-back verification after each copy doubles archive I/O. It is on by default, because it is the only proof the archive copy is correct before the original is deleted, and can be deferred to the periodic re-verify for users who accept that risk.
 
 ### Clean up
 **Built (first cut),** as passes of the planner: a volume whose used plus reserved bytes pass the high-water mark has held torrents removed (obsolete first, then lowest score) until it is under the low-water mark; and a candidate that does not fit where its data ends up may replace held torrents that score at least `swap_margin` lower. Space on a download volume is never made by removing data, since migrations free it. De-seeding without deleting is not used yet: it saves bandwidth, not space. Blob sharing between torrents (hardlinks) is not built, so no blob check is needed yet.

@@ -59,6 +59,10 @@ pub struct AppState {
     pub vpn: watch::Receiver<vpn::Status>,
     /// The bandwidth cap shared by client downloads.
     pub download_throttle: Arc<throttle::Throttle>,
+    /// Download volumes held back while the archive catches up.
+    pub pressure: storage::pressure::Shared,
+    /// Live changes to the running engine (listen port, hold, rate).
+    pub engine_control: Option<engine::PortControl>,
 }
 
 impl AppState {
@@ -76,6 +80,8 @@ impl AppState {
             pirateface: None,
             vpn: watch::channel(vpn::Status::default()).1,
             download_throttle: Arc::new(throttle::Throttle::default()),
+            pressure: storage::pressure::shared(),
+            engine_control: None,
         }
     }
 
@@ -83,6 +89,11 @@ impl AppState {
     /// Caps client downloads at `bytes_per_second` in total; 0 for none.
     pub fn with_download_rate(mut self, bytes_per_second: u64) -> Self {
         self.download_throttle = Arc::new(throttle::Throttle::new(bytes_per_second));
+        self
+    }
+
+    pub fn with_engine_control(mut self, control: engine::PortControl) -> Self {
+        self.engine_control = Some(control);
         self
     }
 
@@ -160,6 +171,7 @@ struct StorageResponse {
     probed_at: Option<u64>,
     volumes: Vec<StorageVolume>,
     pairs: Vec<PairProbe>,
+    pressure: storage::pressure::State,
 }
 
 async fn get_storage(State(state): State<AppState>) -> Response {
@@ -185,6 +197,7 @@ async fn get_storage(State(state): State<AppState>) -> Response {
         probed_at: probe.as_ref().map(|p| p.probed_at),
         volumes,
         pairs: probe.map(|p| p.pairs).unwrap_or_default(),
+        pressure: state.pressure.borrow().clone(),
     })
     .into_response()
 }

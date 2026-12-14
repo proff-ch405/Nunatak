@@ -27,6 +27,16 @@ export function Overview() {
       <section className="card wide" aria-labelledby="storage-heading">
         <h2 id="storage-heading">Storage</h2>
         {storage.error && <p className="error">{storage.error}</p>}
+        {storage.data?.pressure && storage.data.pressure.volumes.length > 0 && (
+          <p className="notice" role="status">
+            {storage.data.pressure.volumes.join(", ")} is filling faster than the archive takes data. New downloads
+            wait there until migrations free space
+            {storage.data.pressure.download_limit
+              ? `, and downloads are held to ${bytes(storage.data.pressure.download_limit)}/s`
+              : ""}
+            .
+          </p>
+        )}
         {storage.data && !storage.data.configured && (
           <p className="muted">No volumes are configured. Add a [[volume]] section to the config file.</p>
         )}
