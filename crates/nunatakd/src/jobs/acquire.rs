@@ -48,6 +48,8 @@ pub enum AcquireError {
     NotReady,
     #[error("this listing has no torrent")]
     NoTorrent,
+    #[error("cannot fetch this listing's details from the provider: {0}")]
+    Details(String),
     #[error("this torrent is already downloaded or seeding")]
     Held,
     #[error(transparent)]
@@ -137,7 +139,23 @@ pub async fn create(
     let torrent_id: Option<i64> = row.get(2);
     let torrent_id = torrent_id.ok_or(AcquireError::NoTorrent)?;
     if !ready {
-        return Err(AcquireError::NotReady);
+        // A listing from Pirate Face's index has no file details yet; fetch
+        // them for this one listing now.
+        let completed = match &state.pirateface {
+            Some(client) if req.provider == crate::providers::pirateface::KIND => {
+                crate::providers::pirateface_index::complete_listing(
+                    &state.pool,
+                    client,
+                    &req.external_id,
+                )
+                .await
+                .map_err(|e| AcquireError::Details(e.to_string()))?
+            }
+            _ => false,
+        };
+        if !completed {
+            return Err(AcquireError::NotReady);
+        }
     }
     let held: Option<i64> = sqlx::query_scalar("SELECT 1 FROM placement WHERE torrent_id = ?1")
         .bind(torrent_id)
@@ -888,6 +906,29 @@ pub async fn reconcile(state: &AppState) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             readded += 1;
         }
+    }
+    // Nunatak's own torrents, such as the Pirate Face index.
+    let system = sqlx::query("SELECT name, magnet, save_path FROM system_torrent")
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    for row in &system {
+        let name: String = row.get(0);
+        if !running.iter().any(|t| t.torrent == name) {
+            state
+                .torrents
+                .add(AddTorrent {
+                    source: Source::Magnet { uri: row.get(1) },
+                    save_path: row.get(2),
+                    file_priorities: Vec::new(),
+                    seed_mode: false,
+                    paused: false,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            readded += 1;
+        }
+        known.insert(name);
     }
     let mut removed = 0;
     for t in running.iter().filter(|t| !known.contains(&t.torrent)) {

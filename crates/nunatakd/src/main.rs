@@ -92,6 +92,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         tracing::info!("Pirate Face sync is turned off in the config file");
     }
+    if file.pirateface.enabled {
+        match nunatakd::providers::pirateface::Client::new(&file.pirateface.url) {
+            Ok(client) => state = state.with_pirateface(client),
+            Err(e) => tracing::error!("Pirate Face: {e}"),
+        }
+        if file.pirateface.index && engine.is_some() {
+            tokio::spawn(nunatakd::providers::pirateface_index::run(
+                state.clone(),
+                file.pirateface.clone(),
+                config.data_dir.clone(),
+            ));
+        } else if file.pirateface.index {
+            tracing::info!("Pirate Face index: needs the torrent engine, which is turned off");
+        }
+    }
     nunatakd::jobs::acquire::spawn_reconciler(&state);
     tokio::spawn({
         let state = state.clone();

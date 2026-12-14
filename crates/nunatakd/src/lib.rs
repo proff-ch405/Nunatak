@@ -48,6 +48,8 @@ pub struct AppState {
     pub planner: Arc<planner::Planner>,
     /// Fetches stalled torrents' files from Hugging Face, when turned on.
     pub http_fallback: Option<Arc<jobs::fallback::Fallback>>,
+    /// Fetches details of Pirate Face listings on demand.
+    pub pirateface: Option<Arc<providers::pirateface::Client>>,
 }
 
 impl AppState {
@@ -62,7 +64,14 @@ impl AppState {
             jobs: Arc::new(jobs::Runner::default()),
             planner: Arc::new(planner::Planner::default()),
             http_fallback: None,
+            pirateface: None,
         }
+    }
+
+    /// Fetches Pirate Face details on demand with `client`.
+    pub fn with_pirateface(mut self, client: providers::pirateface::Client) -> Self {
+        self.pirateface = Some(Arc::new(client));
+        self
     }
 
     /// Falls back to Hugging Face over HTTPS when a torrent stalls.
@@ -234,6 +243,7 @@ async fn acquire(
             auth::error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
         Err(e @ AcquireError::Held) => auth::error(StatusCode::CONFLICT, e.to_string()),
+        Err(e @ AcquireError::Details(_)) => auth::error(StatusCode::BAD_GATEWAY, e.to_string()),
         Err(AcquireError::Job(e)) => job_error(e),
     }
 }

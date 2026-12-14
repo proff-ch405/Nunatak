@@ -126,7 +126,10 @@ interval_minutes = 60   # at least 10
 enabled = true
 url = "https://pirateface.co"
 interval_hours = 6      # at least 6, as Pirate Face asks
+index = true            # download and seed Pirate Face's full catalog (needs the engine)
 ```
+
+With `index = true` and the engine on, Nunatak downloads Pirate Face's catalog torrent, `pirateface/magnet-index`, once a day into the data folder and keeps seeding it. Every model in it appears in the catalog. Their file lists and checksums are fetched from Pirate Face only when you ask to download one.
 
 Torrent engine settings are optional too. These are the defaults:
 

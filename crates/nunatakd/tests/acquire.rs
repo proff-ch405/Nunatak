@@ -93,6 +93,7 @@ impl FakeEngine {
 }
 
 fn name_from_magnet(uri: &str) -> String {
+    let uri = &uri.replace("%3A", ":").replace("%3a", ":");
     if let Some(i) = uri.find("urn:btmh:1220") {
         return uri[i + 13..i + 13 + 64].to_owned();
     }
@@ -1190,4 +1191,182 @@ async fn download_tokens_serve_files_with_ranges_until_revoked() {
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     let r = public(&url, None).await.unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+// Pirate Face magnet index
+
+const ECHO_V1: &str = "e9849e8df34de6d2638b8bf726b5ea644de09c70";
+const ECHO_V2: &str = "54301c7759df0928134bbdfb286f276e3cc4967b3272b95be9b047b44ef47ee4";
+const INDEX_V2: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+#[tokio::test]
+async fn the_pirate_face_index_is_seeded_and_adds_listings_fetched_on_demand() {
+    use nunatakd::providers::{pirateface, pirateface_index};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let host = "127.0.0.1";
+    let ws = |repo: &str, rev: &str| {
+        format!(
+            "ws=http%3A%2F%2F{host}%3A{}%2Fapi%2Fws%2F{}%2F{rev}%2F",
+            server.address().port(),
+            repo.replace('/', "%2F")
+        )
+    };
+    let gone = "4".repeat(40);
+    let week1 = format!(
+        "magnet:?xt=urn:btih:{ECHO_V1}&xt=urn:btmh:1220{ECHO_V2}&{}\nmagnet:?xt=urn:btih:{gone}&{}\n",
+        ws(
+            "chaoyinshe/EchoVLM",
+            "8ddaef2a496f37034b61cb979d47760dfc76f9da"
+        ),
+        ws("org/old", &"5".repeat(40)),
+    );
+    let removed = format!("{gone}\n");
+    let shards = vec![
+        ("magnet-index/LICENSE".to_owned(), b"license".to_vec()),
+        (
+            "magnet-index/shards/2026-11-09.txt".to_owned(),
+            week1.clone().into_bytes(),
+        ),
+        (
+            "magnet-index/shards/removed-2026-11-16.txt".to_owned(),
+            removed.clone().into_bytes(),
+        ),
+    ];
+    let detail = serde_json::json!({
+        "repoId": "pirateface/magnet-index",
+        "revision": "f".repeat(40),
+        "magnet": format!("magnet:?xt=urn:btmh:1220{INDEX_V2}&xt=urn:btih:{}", "6".repeat(40)),
+        "files": [
+            {"path": "shards/2026-11-09.txt", "sha256": sha(week1.as_bytes())},
+            {"path": "shards/removed-2026-11-16.txt", "sha256": sha(removed.as_bytes())},
+        ],
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/torrents"))
+        .and(query_param("repo", "pirateface/magnet-index"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/torrents"))
+        .and(query_param("repo", "chaoyinshe/EchoVLM"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(include_str!("../fixtures/pirateface/echovlm.json")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/torrents/{ECHO_V1}.torrent")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(include_bytes!("../fixtures/pirateface/echovlm.torrent").to_vec()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let volume = tempfile::tempdir().unwrap();
+    let specs = vec![VolumeSpec {
+        name: "main".into(),
+        path: volume.path().to_path_buf(),
+        roles: vec![Role::Download, Role::Archive],
+        budget: 1 << 40,
+    }];
+    let pool = db::open_in_memory().await.unwrap();
+    nunatakd::storage::ledger::sync_volumes(&pool, &specs)
+        .await
+        .unwrap();
+    let engine = FakeEngine::new(shards);
+    let client = pirateface::Client::new(&server.uri())
+        .unwrap()
+        .with_request_gap(Duration::ZERO);
+    let state = AppState::new(pool, specs)
+        .with_torrent_engine(engine.clone())
+        .with_jobs(jobs::Runner::new(Duration::from_millis(20)))
+        .with_pirateface(client.clone());
+    let provider = store::ensure_provider(&state.pool, "pirateface", "pirateface")
+        .await
+        .unwrap();
+    // A listing the site took down, already in the catalog from the feed.
+    sqlx::query(
+        "INSERT INTO snapshot (id, repo_type, repo_id, revision) VALUES (90, 'model', 'org/older', NULL)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let l: i64 = sqlx::query_scalar(
+        "INSERT INTO listing (provider_id, snapshot_id, external_id, ready) VALUES (?1, 90, 'x', 1) RETURNING id",
+    )
+    .bind(provider)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO torrent (listing_id, infohash_v1) VALUES (?1, ?2)")
+        .bind(l)
+        .bind(&gone)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let stats = pirateface_index::sync_once(
+        &state,
+        &client,
+        host,
+        dir.path(),
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!((stats.entries, stats.added, stats.removed), (1, 1, 1));
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT stale_count FROM listing WHERE external_id = 'x'"
+        )
+        .await,
+        1
+    );
+    // The index keeps seeding and survives a reconcile.
+    acquire::reconcile(&state).await.unwrap();
+    assert!(engine.torrents.lock().unwrap().contains_key(INDEX_V2));
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT count(*) FROM system_torrent WHERE build = '2026-11-16'"
+        )
+        .await,
+        1
+    );
+
+    // The new listing has no details until someone asks for it.
+    let ready: bool = sqlx::query_scalar("SELECT ready FROM listing WHERE external_id = ?1")
+        .bind(ECHO_V2)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert!(!ready);
+    let req: acquire::AcquireRequest = serde_json::from_value(serde_json::json!({
+        "provider": "pirateface",
+        "external_id": ECHO_V2,
+    }))
+    .unwrap();
+    let job = acquire::create(&state, &req, acquire::Origin::Manual)
+        .await
+        .unwrap();
+    jobs::cancel(&state, job.id).await.unwrap();
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT file_count FROM listing WHERE external_id = '54301c7759df0928134bbdfb286f276e3cc4967b3272b95be9b047b44ef47ee4'"
+        )
+        .await,
+        17
+    );
 }
