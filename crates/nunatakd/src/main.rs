@@ -57,7 +57,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let engine = if file.engine.enabled {
         let supervisor =
             nunatakd::engine::start(file.engine.clone(), config.data_dir.join("engine"));
-        state = state.with_engine(supervisor.status());
+        state = state
+            .with_engine(supervisor.status())
+            .with_torrent_engine(std::sync::Arc::new(supervisor.handle()));
         Some(supervisor)
     } else {
         tracing::info!("the torrent engine is turned off in the config file");
@@ -79,11 +81,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         tracing::info!("Pirate Face sync is turned off in the config file");
     }
+    nunatakd::jobs::acquire::spawn_reconciler(&state);
     tokio::spawn({
         let state = state.clone();
         async move {
             if let Err(e) = refresh_storage(&state).await {
                 tracing::error!("storage check failed: {e}");
+            }
+            // Jobs need the storage probe to pick volumes.
+            match nunatakd::jobs::resume_all(&state).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(jobs = n, "resumed jobs"),
+                Err(e) => tracing::error!("cannot resume jobs: {e}"),
             }
         }
     });

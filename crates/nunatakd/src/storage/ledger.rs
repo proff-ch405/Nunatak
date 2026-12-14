@@ -208,6 +208,17 @@ pub async fn shrink(pool: &SqlitePool, id: i64, bytes: u64) -> Result<bool, Ledg
     Ok(done.rows_affected() == 1)
 }
 
+/// Adds `bytes` to a volume's recorded usage, for data a job has just
+/// written. The next scan replaces the figure with a measured one.
+pub async fn add_usage(pool: &SqlitePool, volume_id: i64, bytes: u64) -> Result<(), LedgerError> {
+    sqlx::query("UPDATE volume SET used_bytes = used_bytes + ?1 WHERE id = ?2")
+        .bind(to_i64(bytes)?)
+        .bind(volume_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Releases a reservation. Releasing one that is already gone is not an error.
 pub async fn release(pool: &SqlitePool, id: i64) -> Result<(), LedgerError> {
     sqlx::query("DELETE FROM reservation WHERE id = ?1")

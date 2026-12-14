@@ -5,16 +5,20 @@ pub mod catalog;
 pub mod config;
 pub mod db;
 pub mod engine;
+pub mod jobs;
 pub mod providers;
 pub mod storage;
 
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, middleware, routing::get};
+use axum::{
+    Json, Router, middleware,
+    routing::{get, post},
+};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::sync::{RwLock, watch};
@@ -36,6 +40,9 @@ pub struct AppState {
     pub probe: Arc<RwLock<Option<ProbeReport>>>,
     pub engine: watch::Receiver<engine::Status>,
     pub auth: Arc<auth::Auth>,
+    /// The BitTorrent engine the pipelines use.
+    pub torrents: Arc<dyn engine::TorrentEngine>,
+    pub jobs: Arc<jobs::Runner>,
 }
 
 impl AppState {
@@ -46,7 +53,21 @@ impl AppState {
             probe: Arc::new(RwLock::new(None)),
             engine: watch::channel(engine::Status::new(engine::State::Disabled)).1,
             auth: Arc::new(auth::Auth::new(false)),
+            torrents: Arc::new(engine::NoEngine),
+            jobs: Arc::new(jobs::Runner::default()),
         }
+    }
+
+    /// Sends torrents to `engine`.
+    pub fn with_torrent_engine(mut self, engine: Arc<dyn engine::TorrentEngine>) -> Self {
+        self.torrents = engine;
+        self
+    }
+
+    /// Uses `runner` for jobs, for example one that polls faster in tests.
+    pub fn with_jobs(mut self, runner: jobs::Runner) -> Self {
+        self.jobs = Arc::new(runner);
+        self
     }
 
     /// Uses `auth` for logins, for example one with secure cookies.
@@ -140,6 +161,74 @@ async fn get_catalog(
     }
 }
 
+fn job_error(e: jobs::JobError) -> Response {
+    use jobs::JobError;
+    match e {
+        JobError::NotFound(_) => auth::error(StatusCode::NOT_FOUND, e.to_string()),
+        JobError::WrongState { .. } | JobError::Busy => {
+            auth::error(StatusCode::CONFLICT, e.to_string())
+        }
+        JobError::Db(e) => {
+            tracing::error!("job database error: {e}");
+            auth::error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read jobs")
+        }
+    }
+}
+
+async fn list_jobs(State(state): State<AppState>, Query(q): Query<jobs::JobQuery>) -> Response {
+    match jobs::list(&state.pool, &q).await {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => job_error(e),
+    }
+}
+
+async fn get_job(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Response {
+    match jobs::get(&state.pool, id).await {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => job_error(e),
+    }
+}
+
+async fn cancel_job(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Response {
+    match jobs::cancel(&state, id).await {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => job_error(e),
+    }
+}
+
+async fn retry_job(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Response {
+    match jobs::retry(&state, id).await {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => job_error(e),
+    }
+}
+
+async fn acquire(
+    State(state): State<AppState>,
+    Json(req): Json<jobs::acquire::AcquireRequest>,
+) -> Response {
+    use jobs::acquire::AcquireError;
+    match jobs::acquire::create(&state, &req).await {
+        Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
+        Err(e @ AcquireError::NotFound { .. }) => auth::error(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e @ (AcquireError::NotReady | AcquireError::NoTorrent)) => {
+            auth::error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
+        Err(e @ AcquireError::Held) => auth::error(StatusCode::CONFLICT, e.to_string()),
+        Err(AcquireError::Job(e)) => job_error(e),
+    }
+}
+
+async fn list_torrents(State(state): State<AppState>) -> Response {
+    match jobs::acquire::held(&state).await {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => {
+            tracing::error!("cannot read torrents: {e}");
+            auth::error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read torrents")
+        }
+    }
+}
+
 async fn get_engine(State(state): State<AppState>) -> Json<engine::Status> {
     Json(state.engine.borrow().clone())
 }
@@ -215,6 +304,12 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/providers", get(get_providers))
         .route("/catalog", get(get_catalog))
         .route("/engine", get(get_engine))
+        .route("/acquire", post(acquire))
+        .route("/torrents", get(list_torrents))
+        .route("/jobs", get(list_jobs))
+        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/jobs/{id}/retry", post(retry_job))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,
