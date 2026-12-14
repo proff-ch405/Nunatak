@@ -23,6 +23,14 @@ impl RepoType {
             RepoType::Dataset => "dataset",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "model" => Some(RepoType::Model),
+            "dataset" => Some(RepoType::Dataset),
+            _ => None,
+        }
+    }
 }
 
 /// One file in a listing.

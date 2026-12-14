@@ -23,6 +23,7 @@ pub mod bridge {
         pub upload_rate_limit: i32,
         pub connections_limit: i32,
         pub posix_disk_io: bool,
+        pub paused: bool,
     }
 
     /// A torrent to add. Exactly one of `metainfo` and `magnet` is set.

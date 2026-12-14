@@ -31,6 +31,7 @@ const MAX_BODY: u64 = 64 * 1024;
 /// [vpn]
 /// gluetun_url = "http://127.0.0.1:8000"   # gluetun's control server
 /// follow_forwarded_port = true
+/// hold_when_down = true                   # pause torrents while the VPN is down
 /// poll_seconds = 60
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -39,6 +40,11 @@ pub struct Settings {
     /// Unset means no VPN is managed by Nunatak.
     pub gluetun_url: Option<String>,
     pub follow_forwarded_port: bool,
+    /// Pause every torrent, and the HTTPS fallback, while gluetun reports
+    /// that the VPN is not running. gluetun's own firewall already blocks
+    /// traffic then; holding stops Nunatak from counting the stall as
+    /// failures and retrying.
+    pub hold_when_down: bool,
     pub poll_seconds: u64,
 }
 
@@ -47,6 +53,7 @@ impl Default for Settings {
         Self {
             gluetun_url: None,
             follow_forwarded_port: true,
+            hold_when_down: true,
             poll_seconds: 60,
         }
     }
@@ -62,6 +69,8 @@ pub struct Status {
     pub forwarded_port: Option<u16>,
     /// The port the engine was told to listen on, if it follows the VPN.
     pub engine_port: Option<u16>,
+    /// True while transfers are paused because the VPN is down.
+    pub held: bool,
     pub checked_at: Option<String>,
     pub error: Option<String>,
 }
@@ -188,12 +197,37 @@ fn now() -> String {
     )
 }
 
+/// What the poller does with gluetun's answers.
+#[derive(Debug, Clone, Copy)]
+pub struct Policy {
+    pub follow_port: bool,
+    pub hold_when_down: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            follow_port: true,
+            hold_when_down: true,
+        }
+    }
+}
+
 /// Checks gluetun once and updates `status`, moving the engine's port when
-/// the forwarded port changed.
+/// the forwarded port changed and holding transfers while the VPN is down.
 pub async fn check_once(
     client: &Client,
     status: &watch::Sender<Status>,
-    port: Option<&PortControl>,
+    control: Option<&PortControl>,
+) {
+    check(client, status, control, Policy::default()).await;
+}
+
+pub async fn check(
+    client: &Client,
+    status: &watch::Sender<Status>,
+    control: Option<&PortControl>,
+    policy: Policy,
 ) {
     let vpn = client.vpn_status().await;
     // Not asked when the status could not be read either.
@@ -201,8 +235,9 @@ pub async fn check_once(
         Ok(_) => Some(client.forwarded_port().await),
         Err(_) => None,
     };
-    let mut engine_port = port.and_then(PortControl::get);
-    if let (Some(control), Some(Ok(Some(p)))) = (port, &forwarded)
+    let mut engine_port = control.and_then(PortControl::get);
+    if policy.follow_port
+        && let (Some(control), Some(Ok(Some(p)))) = (control, &forwarded)
         && engine_port != Some(*p)
     {
         tracing::info!(
@@ -212,6 +247,21 @@ pub async fn check_once(
         control.set(Some(*p));
         engine_port = Some(*p);
     }
+    // gluetun answered: hold exactly while it says the VPN is not running.
+    // gluetun did not answer: keep the previous hold. Its firewall decides
+    // whether traffic flows either way.
+    if let (Some(control), Ok(state)) = (control, &vpn) {
+        let hold = policy.hold_when_down && state != "running";
+        if hold != control.held() {
+            if hold {
+                tracing::warn!(state = %state, "VPN is down; pausing transfers");
+            } else {
+                tracing::info!("VPN is running; resuming transfers");
+            }
+            control.set_hold(hold);
+        }
+    }
+    let held = control.is_some_and(PortControl::held);
     let error = match (&vpn, &forwarded) {
         (Err(e), _) | (Ok(_), Some(Err(e))) => Some(e.to_string()),
         _ => None,
@@ -226,7 +276,8 @@ pub async fn check_once(
         if let Some(Ok(p)) = forwarded {
             s.forwarded_port = p;
         }
-        s.engine_port = engine_port;
+        s.engine_port = engine_port.filter(|_| policy.follow_port);
+        s.held = held;
         s.checked_at = Some(now());
         s.error = error;
     });
@@ -237,12 +288,15 @@ pub async fn run(
     settings: Settings,
     client: Client,
     status: watch::Sender<Status>,
-    port: Option<PortControl>,
+    control: Option<PortControl>,
 ) {
     let every = Duration::from_secs(settings.poll_seconds.clamp(10, 3600));
-    let port = port.filter(|_| settings.follow_forwarded_port);
+    let policy = Policy {
+        follow_port: settings.follow_forwarded_port,
+        hold_when_down: settings.hold_when_down,
+    };
     loop {
-        check_once(&client, &status, port.as_ref()).await;
+        check(&client, &status, control.as_ref(), policy).await;
         tokio::time::sleep(every).await;
     }
 }

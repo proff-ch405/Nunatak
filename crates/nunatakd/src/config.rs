@@ -172,6 +172,8 @@ pub struct FileConfig {
     pub huggingface: crate::providers::huggingface::Settings,
     #[serde(default)]
     pub vpn: crate::vpn::Settings,
+    #[serde(default)]
+    pub verify: crate::scrub::Settings,
 }
 
 /// Reads and checks the config file. A missing file means defaults and no
@@ -205,6 +207,13 @@ fn parse_file(path: &Path, text: &str) -> Result<FileConfig, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shipped_example_config_parses() {
+        let text = include_str!("../../../deploy/nunatak.example.toml");
+        let file = parse_file(Path::new("nunatak.example.toml"), text).unwrap();
+        assert_eq!(file.volumes.len(), 2);
+    }
 
     #[test]
     fn defaults_apply_when_unset() {

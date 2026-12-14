@@ -64,7 +64,7 @@ impl Strategy {
 }
 
 /// Weights given in the config file replace those of the strategy one by one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WeightOverrides {
     pub tier: Option<f64>,
@@ -121,7 +121,7 @@ pub struct Signals {
 }
 
 /// A score and the terms that make it up, after weighting.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct Breakdown {
     pub total: f64,
     pub tier: f64,

@@ -84,6 +84,11 @@ export function Overview() {
         {vpn.data && !vpn.data.configured && (
           <p className="muted">No VPN is configured. Traffic goes out through the container's own network.</p>
         )}
+        {vpn.data?.held && (
+          <p className="notice" role="status">
+            Transfers are paused until the VPN is running again.
+          </p>
+        )}
         {vpn.data?.configured && (
           <dl className="facts">
             <dt>Status</dt>

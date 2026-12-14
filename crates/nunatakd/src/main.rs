@@ -87,7 +87,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             file.vpn.clone(),
             client,
             tx,
-            engine.as_ref().map(|e| e.port_control()),
+            // Without the engine the hold still pauses the HTTPS fallback.
+            Some(engine.as_ref().map_or_else(
+                || nunatakd::engine::PortControl::new().0,
+                |e| e.port_control(),
+            )),
         ));
     }
     if file.openface.enabled {
@@ -122,6 +126,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     nunatakd::jobs::acquire::spawn_reconciler(&state);
+    nunatakd::jobs::seeding::spawn(&state, file.engine.max_active_seeds);
+    tokio::spawn(nunatakd::scrub::run(state.clone(), file.verify.clone()));
+    nunatakd::planner::load_saved(&state)
+        .await
+        .map_err(|e| format!("cannot read saved settings: {e}"))?;
     tokio::spawn({
         let state = state.clone();
         async move {

@@ -66,7 +66,7 @@ fn download_error(path: &str, e: DownloadError) -> StepError {
 
 /// The files to fetch: each one's path inside the torrent and its
 /// catalog record.
-async fn layout(
+pub(crate) async fn layout(
     state: &AppState,
     target: &Target,
     engine_name: Option<&str>,
@@ -150,6 +150,9 @@ pub(crate) async fn fetch(
     };
     if !is_hex(revision, 40) {
         return Err(StepError::Fail("the listing's commit is not pinned".into()));
+    }
+    if state.vpn.borrow().held {
+        return Err(StepError::Retry("waiting for the VPN".into()));
     }
     let repo_type = match repo_type.as_str() {
         "dataset" => RepoType::Dataset,

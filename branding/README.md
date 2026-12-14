@@ -125,8 +125,8 @@ export function NunatakMark({ size = 24, title = "Nunatak" }: { size?: number; t
 **GitHub README header (switches with the reader's GitHub theme):**
 ```html
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="brand/svg/lockup-horizontal-reversed.svg">
-  <img alt="Nunatak" src="brand/svg/lockup-horizontal.svg" width="360">
+  <source media="(prefers-color-scheme: dark)" srcset="branding/svg/lockup-horizontal-reversed.svg">
+  <img alt="Nunatak" src="branding/svg/lockup-horizontal.svg" width="360">
 </picture>
 ```
 

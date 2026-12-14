@@ -35,3 +35,5 @@ coverage/
 .idea/
 .vscode/
 *.swp
+deploy/config/
+deploy/gluetun/

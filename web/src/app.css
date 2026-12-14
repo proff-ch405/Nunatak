@@ -353,6 +353,7 @@ summary:focus-visible {
 
 /* Wide tables scroll inside their card on narrow screens instead of spilling out. */
 .table-scroll {
+  position: relative; /* keeps visually hidden headers inside the scroll area */
   overflow-x: auto;
 }
 
@@ -498,4 +499,96 @@ code {
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+/* Item detail, settings and audit log. */
+
+.title {
+  font-family: var(--nk-font-display);
+  font-size: 1.5rem;
+  font-weight: 600;
+  margin: -0.5rem 0 1rem;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.875em;
+}
+
+.choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 1rem 2rem;
+}
+
+.choices h3 {
+  margin: 1.25rem 0 0.25rem;
+}
+
+.inline > label:has(input[type="checkbox"]) {
+  gap: 0.4rem;
+}
+
+.crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 0 0 0.5rem;
+}
+
+.crumbs [aria-current] {
+  color: var(--text);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+td .link-button {
+  padding: 0;
+  color: var(--text);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 1rem 1.5rem;
+  margin: 0 0 1rem;
+}
+
+.hint {
+  font-weight: 400;
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+}
+
+fieldset.plain {
+  border: none;
+  padding: 0;
+  margin: 0 0 1rem;
+}
+
+fieldset.plain legend {
+  padding: 0;
+  margin: 0 0 0.5rem;
+  color: var(--text-secondary);
+}
+
+.row-head > label {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+input[type="checkbox"] {
+  accent-color: var(--text);
+}
+
+/* Below this width a table scrolls sideways rather than squeezing names. */
+.table-scroll > table {
+  min-width: 36rem;
+}
+
+/* Let cards shrink so their tables scroll inside them. */
+.stack > *,
+.grid > * {
+  min-width: 0;
 }

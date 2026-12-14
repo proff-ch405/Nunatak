@@ -80,6 +80,15 @@ pub enum Command {
     Files {
         torrent: String,
     },
+    /// Builds a hybrid (v1 and v2) `.torrent` of a file or folder already
+    /// on disk, without adding it. Hashing runs beside the session, so
+    /// other requests are answered meanwhile; the reply can take as long as
+    /// reading every byte. `piece_size` 0 lets libtorrent choose.
+    CreateTorrent {
+        path: String,
+        #[serde(default)]
+        piece_size: u32,
+    },
     /// Reports the status of every torrent.
     Status,
     /// Saves resume data for every torrent that changed since the last save.
@@ -114,6 +123,9 @@ pub struct Settings {
     /// Use plain reads and writes instead of memory-mapped files. Can suit
     /// network filesystems; only read when the session starts.
     pub posix_disk_io: bool,
+    /// Pause every torrent: no peer connections, no announces. Nunatak
+    /// sets it while the VPN reports that it is down.
+    pub paused: bool,
 }
 
 impl Default for Settings {
@@ -129,6 +141,7 @@ impl Default for Settings {
             upload_rate_limit: 0,
             connections_limit: 0,
             posix_disk_io: false,
+            paused: false,
         }
     }
 }
@@ -189,9 +202,20 @@ pub enum Message {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
     Done,
-    Added { torrent: String },
-    Files { files: Vec<FileInfo> },
-    Status { torrents: Vec<TorrentStatus> },
+    Added {
+        torrent: String,
+    },
+    /// A new `.torrent`, base64, and the name the engine will give it.
+    Created {
+        torrent: String,
+        metainfo: String,
+    },
+    Files {
+        files: Vec<FileInfo>,
+    },
+    Status {
+        torrents: Vec<TorrentStatus>,
+    },
 }
 
 /// Something that happened in the engine.

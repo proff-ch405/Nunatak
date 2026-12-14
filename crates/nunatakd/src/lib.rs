@@ -7,8 +7,10 @@ pub mod db;
 pub mod downloads;
 pub mod engine;
 pub mod jobs;
+pub mod library;
 pub mod planner;
 pub mod providers;
+pub mod scrub;
 pub mod storage;
 pub mod vpn;
 
@@ -406,6 +408,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/retry", post(retry_job))
         .nest("/downloads", downloads::admin_routes())
+        .merge(library::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,

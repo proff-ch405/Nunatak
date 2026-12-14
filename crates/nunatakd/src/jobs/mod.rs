@@ -7,9 +7,12 @@
 //! twice does no harm.
 
 pub mod acquire;
+pub mod crossseed;
 pub mod fallback;
 pub mod hash;
+pub mod hfadd;
 pub mod migrate;
+pub mod seeding;
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -138,16 +141,29 @@ pub async fn list(pool: &SqlitePool, query: &JobQuery) -> Result<Vec<Job>, JobEr
     Ok(rows.iter().map(job_from_row).collect())
 }
 
-/// Records an action in the audit log.
+/// Records an action the daemon took in the audit log.
 pub async fn audit(
     pool: &SqlitePool,
     action: &str,
     target: &str,
     detail: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
+    audit_as(pool, "nunatakd", action, target, detail).await
+}
+
+/// Records an action in the audit log. `actor` is "admin" for what the
+/// admin did through the API, "nunatakd" for what the daemon did itself.
+pub async fn audit_as(
+    pool: &SqlitePool,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO audit_log (actor, action, target, detail_json) VALUES ('nunatakd', ?1, ?2, ?3)",
+        "INSERT INTO audit_log (actor, action, target, detail_json) VALUES (?1, ?2, ?3, ?4)",
     )
+    .bind(actor)
     .bind(action)
     .bind(target)
     .bind(detail.to_string())
@@ -264,6 +280,7 @@ async fn drive_once(state: &AppState, id: i64) -> bool {
         let result = match kind.as_str() {
             acquire::KIND => acquire::step(state, id).await,
             migrate::KIND => migrate::step(state, id).await,
+            hfadd::KIND => hfadd::step(state, id).await,
             other => Err(StepError::Fail(format!("unknown job kind {other:?}"))),
         };
         match result {
@@ -297,6 +314,7 @@ async fn clean_up(state: &AppState, kind: &str, id: i64) {
     match kind {
         acquire::KIND => acquire::clean_up(state, id).await,
         migrate::KIND => migrate::clean_up(state, id).await,
+        hfadd::KIND => hfadd::clean_up(state, id).await,
         _ => {}
     }
 }

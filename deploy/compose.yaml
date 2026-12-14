@@ -1,0 +1,57 @@
+# Nunatak behind a gluetun VPN. For a setup without a VPN, use
+# compose.novpn.yaml instead. Values to change are marked CHANGE.
+#
+#   cp nunatak.example.toml config/nunatak.toml   # then edit volumes
+#   cp env.example .env                            # then fill in secrets
+#   cp gluetun-auth.example.toml gluetun/auth/config.toml
+#   docker compose up -d
+#   docker compose logs nunatak | grep 'setup code'
+#
+# See docs/deployment.md for storage and VPN advice. None of the paths
+# below are required; they are examples.
+
+name: nunatak
+
+services:
+  gluetun:
+    image: qmcgaw/gluetun:v3
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun:/dev/net/tun]
+    environment:
+      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:?set VPN_SERVICE_PROVIDER in .env}
+      VPN_TYPE: wireguard
+      WIREGUARD_PRIVATE_KEY: ${WIREGUARD_PRIVATE_KEY:?set WIREGUARD_PRIVATE_KEY in .env}
+      SERVER_COUNTRIES: ${SERVER_COUNTRIES:-}
+      # A forwarded port lets peers reach the engine. Only some VPN
+      # providers offer it; Nunatak follows it when it changes.
+      VPN_PORT_FORWARDING: ${VPN_PORT_FORWARDING:-off}
+      # Your LAN, so the UI answers it. CHANGE to your own range.
+      FIREWALL_OUTBOUND_SUBNETS: ${LAN_SUBNET:-192.168.0.0/16}
+      HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun/auth/config.toml
+    volumes:
+      - ./gluetun:/gluetun
+    ports:
+      # Nunatak shares gluetun's network, so its UI port is published here.
+      - "${NUNATAK_PORT:-8080}:8080"
+    restart: unless-stopped
+
+  nunatak:
+    image: ${NUNATAK_IMAGE:-nunatak:local}
+    build: ..
+    network_mode: service:gluetun
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    user: "${PUID:-1000}:${PGID:-1000}"   # must be able to write every volume
+    environment:
+      GLUETUN_API_KEY: ${GLUETUN_API_KEY:?set GLUETUN_API_KEY in .env}
+      HF_TOKEN: ${HF_TOKEN:-}
+      NUNATAK_COOKIE_SECURE: ${NUNATAK_COOKIE_SECURE:-false}
+    volumes:
+      # Database and config: local storage, never a network share.
+      - ./config:/var/lib/nunatak
+      # One mount for all volumes, so hardlinks and renames work between
+      # them when they share a filesystem. CHANGE to your storage.
+      - ${DATA_ROOT:?set DATA_ROOT in .env}:/data
+    stop_grace_period: 60s   # the engine saves resume data on stop
+    restart: unless-stopped

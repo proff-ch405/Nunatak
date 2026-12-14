@@ -11,7 +11,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 Early development. The daemon serves a health check, a web UI and a JSON API behind an admin login. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits.
 
-A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. When a torrent makes no progress for 30 minutes, Nunatak fetches its files from Hugging Face over HTTPS at the pinned commit, checks them against the provider's SHA-256 and seeds them. Files can be fetched to your own computer with expiring download links (see below). It can follow a gluetun VPN's forwarded port and reads Pirate Face's full catalog from its index torrent. The web UI covers storage, the engine and VPN, the catalog with downloads, held torrents with download links, jobs, and the planner's plan. A model larger than the download volume downloads straight onto the archive volume instead of in batches.
+A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. A file already held elsewhere with the same hash is hardlinked rather than downloaded again. When a torrent makes no progress for 30 minutes, Nunatak fetches its files from Hugging Face over HTTPS at the pinned commit, checks them against the provider's SHA-256 and seeds them. Files can be fetched to your own computer with expiring download links (see below). It can follow a gluetun VPN's forwarded port and reads Pirate Face's full catalog from its index torrent. The web UI covers storage, the engine and VPN, the catalog with downloads, an Add box that finds a pasted repository, link or hash (and can download a repository straight from Hugging Face, seeding it as a torrent of its own), a page per item with its sources and file tree, pins and follows (a followed repository can download new revisions by itself), held torrents with download links, jobs, the planner's plan and settings, and the audit log. A model larger than the download volume downloads straight onto the archive volume instead of in batches.
 
 ## Planned
 
@@ -72,6 +72,10 @@ docker run --rm -p 8080:8080 -p 6881:6881/tcp -p 6881:6881/udp nunatak:dev
 Then open http://localhost:8080. The health check is at http://localhost:8080/healthz. The API has `/api/v1/storage`, `/api/v1/providers`, `/api/v1/engine` and `/api/v1/catalog` (filters: `q`, `repo_type`, `tier`, `health`, `include_stale`, `limit`, `offset`).
 
 To download a listing, send `POST /api/v1/acquire` with `{"provider": "...", "external_id": "..."}` as the catalog shows them. That creates a job; follow it at `/api/v1/jobs/{id}`, and cancel or retry it with `POST /api/v1/jobs/{id}/cancel` or `/retry`. `/api/v1/jobs` lists jobs (filter: `state`) and `/api/v1/torrents` lists what Nunatak holds, with live figures from the engine. A job that fails or is cancelled removes its partial download.
+
+## Running with Docker Compose
+
+`deploy/` has two Compose files: `compose.yaml` runs Nunatak inside a gluetun VPN container, and `compose.novpn.yaml` runs it on its own. Copy `env.example` to `.env` and `nunatak.example.toml` to `config/nunatak.toml` next to them, fill in the values marked CHANGE, then run `docker compose up -d` (or `docker compose -f compose.novpn.yaml up -d`). With gluetun, also copy `gluetun-auth.example.toml` to `gluetun/auth/config.toml` and set its key. `.env` holds secrets: never commit it. See [docs/deployment.md](docs/deployment.md) for storage and VPN advice.
 
 ## Logging in
 
@@ -147,16 +151,28 @@ download_rate_limit = 0     # per second, such as "50 MB"; 0 means no limit
 upload_rate_limit = 0
 connections_limit = 0       # 0 keeps libtorrent's default
 posix_disk_io = false       # plain reads and writes instead of memory-mapped files
+max_active_seeds = 0        # finished torrents seeding at once, rarest first; 0 means all
 # binary = "/path/to/nunatak-engine"   # default: next to nunatakd, then PATH
 ```
 
-Behind gluetun, Nunatak can follow the VPN's forwarded port (see `docs/deployment.md`). The API key goes in the environment variable `GLUETUN_API_KEY`, not in this file:
+Behind gluetun, Nunatak can follow the VPN's forwarded port, and pauses all transfers while gluetun reports the VPN down (see `docs/deployment.md`). The API key goes in the environment variable `GLUETUN_API_KEY`, not in this file:
 
 ```toml
 [vpn]
 gluetun_url = "http://127.0.0.1:8000"   # unset: no VPN managed by Nunatak
 follow_forwarded_port = true
+hold_when_down = true
 poll_seconds = 60
+```
+
+Stored files are checked again in the background: a small slice every hour, so each file is read once per cycle. A file that no longer matches is marked corrupt, recorded in the audit log, and its torrent is rechecked so the engine fetches the damaged pieces again.
+
+```toml
+[verify]
+enabled = true
+cycle_days = 90
+every_minutes = 60
+max_read_mib_s = 64          # read throttle while checking
 ```
 
 The engine keeps its resume data in `<data dir>/engine`. When it stops it saves resume data, which can take several seconds with many torrents, so give the container time to stop (`stop_grace_period: 60s` in Compose).

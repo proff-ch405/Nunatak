@@ -21,6 +21,9 @@ pub const BINARY: &str = "nunatak-engine";
 /// How long the engine gets to save resume data when the daemon stops.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+/// How long making a `.torrent` may take: hashing terabytes over a slow
+/// share takes hours.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(48 * 3600);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A run this long resets the restart backoff.
 const STABLE_RUN: Duration = Duration::from_secs(300);
@@ -37,6 +40,7 @@ const STABLE_RUN: Duration = Duration::from_secs(300);
 /// natpmp = false
 /// download_rate_limit = 0       # per second, such as "50 MB"; 0 for none
 /// upload_rate_limit = 0
+/// max_active_seeds = 0          # finished torrents seeding at once; 0 for all
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -65,6 +69,13 @@ pub struct Settings {
     pub connections_limit: u32,
     /// Plain reads and writes instead of memory-mapped files.
     pub posix_disk_io: bool,
+    /// Finished torrents that seed at once; the rest are paused, those
+    /// with the fewest seeders in their swarm running first. 0 means all.
+    pub max_active_seeds: u32,
+    /// Every torrent paused, while the VPN is down. Set at run time, never
+    /// from the config file.
+    #[serde(skip)]
+    pub hold: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +94,8 @@ impl Default for Settings {
             upload_rate_limit: 0,
             connections_limit: 0,
             posix_disk_io: false,
+            max_active_seeds: 0,
+            hold: false,
         }
     }
 }
@@ -131,6 +144,7 @@ impl Settings {
             upload_rate_limit: self.upload_rate_limit,
             connections_limit: self.connections_limit,
             posix_disk_io: self.posix_disk_io,
+            paused: self.hold,
         }
     }
 }
@@ -159,6 +173,8 @@ pub struct Status {
     pub listening: Vec<String>,
     pub restarts: u32,
     pub last_error: Option<String>,
+    /// Every torrent is paused because the VPN is down.
+    pub held: bool,
 }
 
 impl Status {
@@ -170,6 +186,7 @@ impl Status {
             listening: Vec::new(),
             restarts: 0,
             last_error: None,
+            held: false,
         }
     }
 }
@@ -227,6 +244,27 @@ impl dyn TorrentEngine {
         }
     }
 
+    /// Makes a `.torrent` of a folder on disk. Returns the name the engine
+    /// will give it and its bytes.
+    pub async fn create_torrent(&self, path: &str) -> Result<(String, Vec<u8>), EngineError> {
+        use base64::Engine as _;
+        match self
+            .request(Command::CreateTorrent {
+                path: path.to_owned(),
+                piece_size: 0,
+            })
+            .await?
+        {
+            Response::Created { torrent, metainfo } => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(metainfo)
+                    .map_err(|_| EngineError::Unexpected)?;
+                Ok((torrent, bytes))
+            }
+            _ => Err(EngineError::Unexpected),
+        }
+    }
+
     pub async fn status(&self) -> Result<Vec<TorrentStatus>, EngineError> {
         match self.request(Command::Status).await? {
             Response::Status { torrents } => Ok(torrents),
@@ -261,10 +299,18 @@ impl TorrentEngine for EngineHandle {
             let Some(engine) = engine else {
                 return Err(EngineError::Unavailable("not running".into()));
             };
-            engine.request(command).await.map_err(|e| match e {
-                ClientError::Engine(message) => EngineError::Refused(message),
-                other => EngineError::Unavailable(other.to_string()),
-            })
+            // Making a torrent reads every byte of its files.
+            let timeout = match command {
+                Command::CreateTorrent { .. } => CREATE_TIMEOUT,
+                _ => nunatak_engine_proto::client::REPLY_TIMEOUT,
+            };
+            engine
+                .request_with_timeout(command, timeout)
+                .await
+                .map_err(|e| match e {
+                    ClientError::Engine(message) => EngineError::Refused(message),
+                    other => EngineError::Unavailable(other.to_string()),
+                })
         })
     }
 }
@@ -305,28 +351,49 @@ impl Supervisor {
     }
 }
 
-/// Overrides the configured listen port. `None` goes back to the config
-/// file's port.
+/// What can change while the engine runs: the listen port, which `None`
+/// returns to the config file's, and a hold that pauses every torrent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Live {
+    pub port: Option<u16>,
+    pub hold: bool,
+}
+
+/// Changes the engine's listen port or holds its torrents while it runs,
+/// such as to follow a VPN.
 #[derive(Clone)]
-pub struct PortControl(Arc<watch::Sender<Option<u16>>>);
+pub struct PortControl(Arc<watch::Sender<Live>>);
 
 impl PortControl {
     /// A control and the receiving end, for a supervisor or a test.
-    pub fn new() -> (Self, watch::Receiver<Option<u16>>) {
-        let (tx, rx) = watch::channel(None);
+    pub fn new() -> (Self, watch::Receiver<Live>) {
+        let (tx, rx) = watch::channel(Live::default());
         (Self(Arc::new(tx)), rx)
     }
 
     pub fn set(&self, port: Option<u16>) {
-        self.0.send_if_modified(|p| {
-            let changed = *p != port;
-            *p = port;
+        self.0.send_if_modified(|l| {
+            let changed = l.port != port;
+            l.port = port;
             changed
         });
     }
 
     pub fn get(&self) -> Option<u16> {
-        *self.0.borrow()
+        self.0.borrow().port
+    }
+
+    /// Pauses every torrent (true) or lets them run again (false).
+    pub fn set_hold(&self, hold: bool) {
+        self.0.send_if_modified(|l| {
+            let changed = l.hold != hold;
+            l.hold = hold;
+            changed
+        });
+    }
+
+    pub fn held(&self) -> bool {
+        self.0.borrow().hold
     }
 }
 
@@ -397,11 +464,15 @@ async fn supervise(
     status: watch::Sender<Status>,
     current: watch::Sender<Option<Arc<EngineProcess>>>,
     mut stop: watch::Receiver<bool>,
-    mut port: watch::Receiver<Option<u16>>,
+    mut port: watch::Receiver<Live>,
 ) {
-    let current_settings = |port: Option<u16>| match port {
-        Some(p) => settings.with_port(p),
-        None => settings.clone(),
+    let current_settings = |live: Live| {
+        let mut s = match live.port {
+            Some(p) => settings.with_port(p),
+            None => settings.clone(),
+        };
+        s.hold = live.hold;
+        s
     };
     let Some(binary) = find_binary(settings.binary.as_deref()) else {
         let where_ = match &settings.binary {
@@ -438,6 +509,7 @@ async fn supervise(
                     s.state = State::Running;
                     s.version = Some(info.version);
                     s.libtorrent = Some(info.libtorrent);
+                    s.held = launch_settings.hold;
                 });
                 let outcome =
                     watch_engine(&engine, &status, &mut stop, &mut port, &current_settings).await;
@@ -483,8 +555,8 @@ async fn watch_engine(
     engine: &EngineProcess,
     status: &watch::Sender<Status>,
     stop: &mut watch::Receiver<bool>,
-    port: &mut watch::Receiver<Option<u16>>,
-    settings_for: &impl Fn(Option<u16>) -> Settings,
+    port: &mut watch::Receiver<Live>,
+    settings_for: &impl Fn(Live) -> Settings,
 ) -> Outcome {
     let mut events = engine.subscribe();
     loop {
@@ -494,8 +566,15 @@ async fn watch_engine(
             Ok(()) = port.changed() => {
                 let wanted = *port.borrow_and_update();
                 let settings = settings_for(wanted);
-                tracing::info!(port = settings.listen_port, "torrent engine: changing the listen port");
-                status.send_modify(|s| s.listening.clear());
+                tracing::info!(
+                    port = settings.listen_port,
+                    hold = settings.hold,
+                    "torrent engine: applying settings"
+                );
+                status.send_modify(|s| {
+                    s.listening.clear();
+                    s.held = settings.hold;
+                });
                 if let Err(e) = engine
                     .request(Command::Configure(settings.engine_settings()))
                     .await
