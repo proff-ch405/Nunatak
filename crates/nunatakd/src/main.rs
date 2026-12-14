@@ -138,6 +138,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|e| format!("cannot read saved settings: {e}"))?;
     nunatakd::jobs::seeding::spawn(&state);
+    nunatakd::stats::spawn(&state);
     nunatakd::storage::pressure::spawn(&state, file.backpressure);
     tokio::spawn(nunatakd::scrub::run(state.clone(), file.verify.clone()));
     nunatakd::planner::load_saved(&state)

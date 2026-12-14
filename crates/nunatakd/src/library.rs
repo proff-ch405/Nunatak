@@ -123,7 +123,10 @@ pub struct Revision {
 
 async fn snapshot(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match load_snapshot(&state, id).await {
-        Ok(Some(s)) => Json(s).into_response(),
+        Ok(Some(s)) => {
+            crate::stats::record_view(&state.pool, id).await;
+            Json(s).into_response()
+        }
         Ok(None) => error(StatusCode::NOT_FOUND, "no such snapshot"),
         Err(e) => internal("cannot read the snapshot", e),
     }

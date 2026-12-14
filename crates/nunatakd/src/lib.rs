@@ -14,6 +14,7 @@ pub mod planner;
 pub mod providers;
 pub mod scrub;
 pub mod settings;
+pub mod stats;
 pub mod storage;
 pub mod throttle;
 pub mod vpn;
@@ -459,6 +460,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .merge(library::routes())
         .merge(admin::routes())
         .merge(settings::routes())
+        .merge(stats::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,

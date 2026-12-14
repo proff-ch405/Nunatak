@@ -347,6 +347,12 @@ pub struct TorrentStatus {
     /// The folder the torrent's files are in.
     #[serde(default)]
     pub save_path: String,
+    /// Payload bytes uploaded and downloaded since the torrent was first
+    /// added, kept across restarts in the engine's resume data.
+    #[serde(default)]
+    pub all_time_upload: u64,
+    #[serde(default)]
+    pub all_time_download: u64,
 }
 
 #[cfg(test)]

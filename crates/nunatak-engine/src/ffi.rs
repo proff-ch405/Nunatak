@@ -86,6 +86,8 @@ pub mod bridge {
         pub total_wanted_done: i64,
         pub download_rate: i64,
         pub upload_rate: i64,
+        pub all_time_upload: i64,
+        pub all_time_download: i64,
         pub peers: i32,
         pub seeds: i32,
         pub swarm_seeds: i32,

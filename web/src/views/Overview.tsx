@@ -1,6 +1,6 @@
 import { api } from "../api";
 import { bytes, percent, when, words } from "../format";
-import type { EngineStatus, Provider, Storage, VpnStatus } from "../types";
+import type { EngineStatus, Provider, Stats, StatsMove, Storage, VpnStatus } from "../types";
 import { useLoad } from "../useLoad";
 
 const EVERY_MS = 15_000;
@@ -16,11 +16,82 @@ function Meter({ used, reserved, budget }: { used: number; reserved: number; bud
   );
 }
 
+/** How far a move or rolling download has got, in words. */
+export function moveText(m: StatsMove): string {
+  const p = m.progress ?? {};
+  const num = (k: string) => (typeof p[k] === "number" ? (p[k] as number) : 0);
+  if (m.state === "queued") return "waiting";
+  if (num("files_total") > 0 && "files_moved" in p) {
+    return `${num("files_moved")} of ${num("files_total")} files moved to the archive`;
+  }
+  if (num("bytes_total") > 0) {
+    return `${percent(num("bytes_done"), num("bytes_total"))}% of ${bytes(num("bytes_total"))}`;
+  }
+  return typeof p.stage === "string" ? words(p.stage) : "running";
+}
+
+function Contribution({ stats }: { stats: Stats }) {
+  return (
+    <>
+      <dl className="facts">
+        <dt>Uploaded</dt>
+        <dd>{bytes(stats.uploaded_bytes)}</dd>
+        <dt>Downloaded</dt>
+        <dd>{bytes(stats.downloaded_bytes)}</dd>
+        <dt>Ratio</dt>
+        <dd>{stats.ratio === null ? "none yet" : stats.ratio.toFixed(2)}</dd>
+        <dt>Served to clients</dt>
+        <dd>
+          {stats.served_count.toLocaleString()} files, {bytes(stats.served_bytes)}
+        </dd>
+      </dl>
+      {stats.top.length > 0 && (
+        <>
+          <h3 className="small">Uploaded most</h3>
+          <ul className="plain">
+            {stats.top.map((t) => (
+              <li key={t.torrent_id} className="row-head">
+                <span>{t.label}</span>
+                <span className="spacer" />
+                <span className="num">{bytes(t.uploaded_bytes)}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </>
+  );
+}
+
+function Moves({ title, rows, empty }: { title: string; rows: StatsMove[]; empty: string }) {
+  return (
+    <>
+      <h3 className="small">{title}</h3>
+      {rows.length === 0 ? (
+        <p className="muted small">{empty}</p>
+      ) : (
+        <ul className="plain">
+          {rows.map((m) => (
+            <li key={m.job_id} className="row-head">
+              <span>{m.label}</span>
+              <span className="spacer" />
+              <span className="muted small">
+                job {m.job_id}: {moveText(m)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
 export function Overview() {
   const storage = useLoad((s) => api<Storage>("/storage", { signal: s }), "", EVERY_MS, ["storage"]);
   const engine = useLoad((s) => api<EngineStatus>("/engine", { signal: s }), "", EVERY_MS, ["engine"]);
   const vpn = useLoad((s) => api<VpnStatus>("/vpn", { signal: s }), "", EVERY_MS, ["vpn"]);
   const providers = useLoad((s) => api<Provider[]>("/providers", { signal: s }), "", EVERY_MS);
+  const stats = useLoad((s) => api<Stats>("/stats", { signal: s }), "", EVERY_MS, ["jobs"]);
 
   return (
     <div className="grid">
@@ -61,6 +132,26 @@ export function Overview() {
             </li>
           ))}
         </ul>
+      </section>
+
+      <section className="card" aria-labelledby="contribution-heading">
+        <h2 id="contribution-heading">Contribution</h2>
+        {stats.error && <p className="error">{stats.error}</p>}
+        {stats.data && <Contribution stats={stats.data} />}
+      </section>
+
+      <section className="card" aria-labelledby="moving-heading">
+        <h2 id="moving-heading">Moving</h2>
+        {stats.data && (
+          <>
+            <Moves title="Between volumes" rows={stats.data.moves} empty="No moves in progress." />
+            <Moves
+              title="Larger than a download volume"
+              rows={stats.data.rolling}
+              empty="Nothing is being fetched a few files at a time."
+            />
+          </>
+        )}
       </section>
 
       <section className="card" aria-labelledby="engine-heading">

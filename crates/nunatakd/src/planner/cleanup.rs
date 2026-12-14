@@ -21,6 +21,9 @@ pub async fn held(pool: &SqlitePool) -> Result<Vec<HeldItem>, sqlx::Error> {
                 l.tier, l.seeders, l.slice_min_seeders,
                 ",
         crate::intents_sql!(),
+        ",
+         (SELECT u.served_count FROM snapshot_usage u WHERE u.snapshot_id = s.id),
+         (SELECT u.views FROM snapshot_usage u WHERE u.snapshot_id = s.id)",
         "
          FROM placement p
          JOIN torrent t ON t.id = p.torrent_id
@@ -55,7 +58,10 @@ pub async fn held(pool: &SqlitePool) -> Result<Vec<HeldItem>, sqlx::Error> {
                         .split(',')
                         .filter_map(Intent::parse)
                         .max(),
-                    usage: 0.0,
+                    usage: crate::stats::usage_score(
+                        row.get::<Option<i64>, _>(12).unwrap_or(0),
+                        row.get::<Option<i64>, _>(13).unwrap_or(0),
+                    ),
                     bytes_to_fetch: 0,
                 },
             }

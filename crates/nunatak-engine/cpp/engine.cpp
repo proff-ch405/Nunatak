@@ -130,6 +130,8 @@ Status to_status(const lt::torrent_status& st, const std::string& name) {
   s.total_wanted_done = st.total_wanted_done;
   s.download_rate = st.download_payload_rate;
   s.upload_rate = st.upload_payload_rate;
+  s.all_time_upload = st.all_time_upload;
+  s.all_time_download = st.all_time_download;
   s.peers = st.num_peers;
   s.seeds = st.num_seeds;
   s.swarm_seeds = st.num_complete;

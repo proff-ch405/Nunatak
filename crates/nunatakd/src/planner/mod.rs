@@ -206,6 +206,9 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error
                            AND pl.engine_state IS NOT 'seeding'),
                 ",
         crate::intents_sql!(),
+        ",
+         (SELECT u.served_count FROM snapshot_usage u WHERE u.snapshot_id = s.id),
+         (SELECT u.views FROM snapshot_usage u WHERE u.snapshot_id = s.id)",
         "
          FROM listing l
          JOIN provider p ON p.id = l.provider_id
@@ -243,7 +246,10 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error
                     seeders: row.get(7),
                     slice_min_seeders: row.get(8),
                     intent,
-                    usage: 0.0,
+                    usage: crate::stats::usage_score(
+                        row.get::<Option<i64>, _>(12).unwrap_or(0),
+                        row.get::<Option<i64>, _>(13).unwrap_or(0),
+                    ),
                     bytes_to_fetch: if held { 0 } else { size.unwrap_or(0) },
                 },
             }

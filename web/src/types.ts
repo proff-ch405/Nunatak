@@ -285,3 +285,22 @@ export interface TransfersView {
   file: Transfers;
   saved: boolean;
 }
+
+export interface StatsMove {
+  job_id: number;
+  state: string;
+  label: string;
+  progress: Record<string, unknown> | null;
+}
+
+/** What Nunatak gave back and what is moving, from `/stats`. */
+export interface Stats {
+  uploaded_bytes: number;
+  downloaded_bytes: number;
+  ratio: number | null;
+  served_count: number;
+  served_bytes: number;
+  top: { torrent_id: number; label: string; uploaded_bytes: number; downloaded_bytes: number }[];
+  moves: StatsMove[];
+  rolling: StatsMove[];
+}

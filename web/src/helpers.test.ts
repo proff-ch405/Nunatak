@@ -89,3 +89,15 @@ describe("fileBase64", () => {
     expect(await fileBase64(blob)).toBe("AP9kOg==");
   });
 });
+
+describe("moveText", () => {
+  it("says how far a move or rolling download has got", async () => {
+    const { moveText } = await import("./views/Overview");
+    const m = (state: string, progress: Record<string, unknown> | null) => ({ job_id: 1, state, label: "x", progress });
+    expect(moveText(m("queued", null))).toBe("waiting");
+    expect(moveText(m("running", { files_total: 4, files_moved: 1, rolling: true }))).toBe(
+      "1 of 4 files moved to the archive",
+    );
+    expect(moveText(m("running", { bytes_total: 200, bytes_done: 50 }))).toMatch(/^25% of /);
+  });
+});

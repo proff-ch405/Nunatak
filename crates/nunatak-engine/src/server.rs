@@ -99,6 +99,8 @@ pub fn torrent_status(s: &bridge::Status) -> TorrentStatus {
         total_wanted_done: bytes(s.total_wanted_done),
         download_rate: bytes(s.download_rate),
         upload_rate: bytes(s.upload_rate),
+        all_time_upload: bytes(s.all_time_upload),
+        all_time_download: bytes(s.all_time_download),
         peers: count(s.peers),
         seeds: count(s.seeds),
         swarm_seeds: known(s.swarm_seeds),

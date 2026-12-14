@@ -77,6 +77,8 @@ struct FakeEngine {
     up: Mutex<bool>,
     priority_sets: Mutex<Vec<Vec<u8>>>,
     renames: Mutex<Vec<String>>,
+    /// What every torrent reports as uploaded since it was added.
+    uploaded: Mutex<u64>,
 }
 
 impl FakeEngine {
@@ -306,6 +308,8 @@ impl TorrentEngine for FakeEngine {
                             swarm_peers: None,
                             error: None,
                             save_path: t.save_path.to_string_lossy().into_owned(),
+                            all_time_upload: *self.uploaded.lock().unwrap(),
+                            all_time_download: 0,
                         })
                         .collect(),
                 },
@@ -2263,4 +2267,44 @@ async fn files_on_a_volume_are_made_into_a_torrent_and_seeded_in_place() {
             std::fs::metadata(folder.join("weights.bin")).unwrap().ino()
         );
     }
+}
+
+#[tokio::test]
+async fn uploads_add_up_across_engine_restarts_and_downloads_count_as_usage() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+
+    *s.engine.uploaded.lock().unwrap() = 5000;
+    assert_eq!(
+        nunatakd::stats::record_transfers(&s.state).await.unwrap(),
+        1
+    );
+    // Reported again unchanged: nothing more is added.
+    nunatakd::stats::record_transfers(&s.state).await.unwrap();
+    // The engine restarted without its totals and counts from 0 again.
+    *s.engine.uploaded.lock().unwrap() = 1000;
+    nunatakd::stats::record_transfers(&s.state).await.unwrap();
+    assert_eq!(
+        scalar(&s.state, "SELECT uploaded_bytes FROM torrent").await,
+        6000
+    );
+
+    let torrent_id = scalar(&s.state, "SELECT id FROM torrent").await;
+    nunatakd::stats::record_served(&s.state.pool, torrent_id, 5000, true).await;
+    nunatakd::stats::record_served(&s.state.pool, torrent_id, 100, false).await;
+    assert_eq!(
+        scalar(&s.state, "SELECT served_count FROM snapshot_usage").await,
+        1
+    );
+    assert_eq!(
+        scalar(&s.state, "SELECT served_bytes FROM snapshot_usage").await,
+        5100
+    );
+    let held = nunatakd::planner::cleanup::held(&s.state.pool)
+        .await
+        .unwrap();
+    assert!(held[0].signals.usage > 0.0);
 }

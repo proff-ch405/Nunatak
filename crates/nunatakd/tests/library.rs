@@ -466,7 +466,9 @@ async fn transfer_settings_apply_at_once_and_survive_a_restart() {
         "max_active_seeds": 3,
         "client_max_rate": "1 MB",
     });
-    let (status, v) = s.call("PUT", "/api/v1/settings/transfers", Some(body)).await;
+    let (status, v) = s
+        .call("PUT", "/api/v1/settings/transfers", Some(body))
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["saved"], true);
     assert_eq!(v["settings"]["download_rate_limit"], 20_000_000);
@@ -485,4 +487,25 @@ async fn transfer_settings_apply_at_once_and_survive_a_restart() {
     let (_, v) = s.call("DELETE", "/api/v1/settings/transfers", None).await;
     assert_eq!(v["saved"], false);
     assert_eq!(s.state.download_throttle.rate(), 0);
+}
+
+#[tokio::test]
+async fn stats_start_at_zero_and_views_count() {
+    let s = setup().await;
+    let (status, v) = s.call("GET", "/api/v1/stats", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["uploaded_bytes"], 0);
+    assert!(v["ratio"].is_null());
+    assert_eq!(v["moves"], json!([]));
+    let id = s.snapshot_id('b').await;
+    s.call("GET", &format!("/api/v1/snapshots/{id}"), None)
+        .await;
+    s.call("GET", &format!("/api/v1/snapshots/{id}"), None)
+        .await;
+    let views: i64 = sqlx::query_scalar("SELECT views FROM snapshot_usage WHERE snapshot_id = ?1")
+        .bind(id)
+        .fetch_one(&s.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(views, 2);
 }
