@@ -352,6 +352,8 @@ JSON over HTTP under `/api/v1`, served by axum. The admin is authenticated by a 
 
 `nunatak` talks to the local API, so it works the same in the container and remotely.
 
+**Built (first cut):** `nunatak login` (the admin password, from `NUNATAK_PASSWORD` or a prompt; the session is kept in `~/.config/nunatak/session.json`, mode 0600, for the server it came from), `logout`, `status`, `find`, `add <query> [--hf] [--pin] [--follow]` (the best-seeded listing that is not held, else the repository from Hugging Face), `torrents`, `jobs [--watch]`, `cancel`, `retry`, `plan [--now]` and `link <torrent> [--path] [--hours]`. It ships in the container image. Not built yet: `migrate`, `verify` and `engine rebuild`, which need API routes of their own.
+
 ```
 nunatak status
 nunatak add <hf-repo|magnet|path|sha256> [--files GLOB] [--pin|--follow]

@@ -87,6 +87,21 @@ no admin password is set; open the web UI and enter this setup code with a new p
 
 Enter it with a password of at least 12 characters. A new code is made at each start until a password is set. Everything under `/api/v1` except `/api/v1/auth/*` then needs the login cookie, and requests that change something also need the `X-CSRF-Token` header returned by `/api/v1/auth/login`. Repeated wrong passwords make further attempts wait. To reset a forgotten password, stop Nunatak, delete the `admin` row from the database (`sqlite3 nunatak.db 'DELETE FROM admin'`) and start it again for a new setup code.
 
+## Command line
+
+`nunatak` drives a running server through the same API, from inside the container or another machine:
+
+```
+nunatak --url http://nas:8080 login     # asks for the admin password; kept for 30 days
+nunatak status                          # volumes, engine, VPN
+nunatak add allenai/OLMo-2-1124-13B --pin
+nunatak add https://huggingface.co/org/model --hf   # fetch from Hugging Face even if listed
+nunatak jobs --watch
+nunatak link 12 --path onnx --hours 48  # a download link for one folder of a held torrent
+```
+
+`nunatak --help` lists the rest. Inside the container: `docker exec -it nunatak nunatak login`.
+
 ## Configuration
 
 Process settings are environment variables:

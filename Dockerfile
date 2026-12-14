@@ -32,6 +32,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p nunatakd -p nunatak-engine \
     && install -D target/release/nunatakd /out/nunatakd \
+    && install -D target/release/nunatak /out/nunatak \
     && install -D target/release/nunatak-engine /out/nunatak-engine \
     && install -d -o 65532 -g 65532 /out/data
 # The runtime image has libstdc++ and OpenSSL but not libtorrent.
@@ -46,7 +47,7 @@ LABEL org.opencontainers.image.title="Nunatak" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/proff-ch405/nunatak"
 
-COPY --from=daemon /out/nunatakd /out/nunatak-engine /usr/local/bin/
+COPY --from=daemon /out/nunatakd /out/nunatak /out/nunatak-engine /usr/local/bin/
 COPY --from=daemon /out/lib/ /usr/lib/
 COPY --from=web /src/web/dist /usr/share/nunatak/web
 # Database and config. Mount a local volume here, not a network share.
