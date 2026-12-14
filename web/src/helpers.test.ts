@@ -1,0 +1,50 @@
+import { describe, expect, it } from "vitest";
+import { bytes, percent, words } from "./format";
+import { folders } from "./views/Torrents";
+import { summary } from "./views/Jobs";
+import type { Job } from "./types";
+
+describe("format", () => {
+  it("uses decimal units", () => {
+    expect(bytes(0)).toBe("0 B");
+    expect(bytes(1500)).toBe("1.5 KB");
+    expect(bytes(2_000_000_000_000)).toBe("2.0 TB");
+    expect(bytes(null)).toBe("unknown");
+  });
+  it("clamps percentages", () => {
+    expect(percent(5, 0)).toBe(0);
+    expect(percent(150, 100)).toBe(100);
+  });
+  it("turns snake case into words", () => {
+    expect(words("dry_run")).toBe("dry run");
+  });
+});
+
+describe("folders", () => {
+  it("lists every parent folder once", () => {
+    const files = [
+      { path: "config.json", size: 1, sha256: null },
+      { path: "onnx/model.onnx", size: 1, sha256: null },
+      { path: "onnx/fp16/model.onnx", size: 1, sha256: null },
+    ];
+    expect(folders(files)).toEqual(["onnx", "onnx/fp16"]);
+  });
+});
+
+describe("job summary", () => {
+  it("describes a download that fell back to HTTPS", () => {
+    const job: Job = {
+      id: 1,
+      kind: "acquire",
+      state: "running",
+      torrent_id: 1,
+      target: {},
+      progress: { stage: "http", bytes_total: 2000, bytes_done: 1000, http: true, http_bytes: 500 },
+      attempts: 0,
+      error: null,
+      created_at: "",
+      updated_at: "",
+    };
+    expect(summary(job)).toBe("http · 1.0 KB of 2.0 KB · over HTTPS: 500 B");
+  });
+});

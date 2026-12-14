@@ -340,6 +340,11 @@ JSON over HTTP under `/api/v1`, served by axum. The admin is authenticated by a 
 - `GET /dl/{token}.zip` streams an uncompressed ZIP for small selections, with a size cap.
 - Files are read with ranged I/O; nothing is buffered in memory. Downloads have their own bandwidth cap so they do not starve seeding.
 
+### Web UI
+- **Built (first cut):** a React app with no router or state library, served by nunatakd from `web/dist`. It checks `/auth/status` and shows first-time setup (with the setup code from the log) or login, then six sections: Overview (volumes with budget meters, engine, VPN, providers), Catalog (search, paging, download), Torrents (state and engine figures, file list, download links limited to a folder, remove), Jobs (progress, cancel, retry), Planner (mode, actions and best candidates, plan now) and Download links (list, revoke). Lists poll every 5 to 60 seconds; `GET /events` (server-sent events) would replace that later.
+- Only brand tokens are used. Dark mode keeps the approach of the placeholder page (Granite ground, on-dark text, bordered cards) until dark surface tokens are reviewed. There are no status colors: states are words, errors are marked with text and a border, and Lichen is used only for focus and the current section.
+- Not built yet: a file tree for very large torrents (the file list is flat), intents (follow, pin), settings, and the audit log.
+
 ## 9. CLI
 
 `nunatak` talks to the local API, so it works the same in the container and remotely.
