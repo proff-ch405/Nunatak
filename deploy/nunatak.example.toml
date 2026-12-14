@@ -21,6 +21,7 @@ budget = "20 TB"             # CHANGE
 [openface]
 enabled = true
 interval_minutes = 60
+heartbeat = false            # true reports what you seed to OpenFace (shares your address)
 
 [pirateface]
 enabled = true
@@ -45,6 +46,7 @@ strategy = "balanced"
 [huggingface]
 fallback = true
 stall_minutes = 30
+downloads_per_host = 4       # files fetched from one host at once, across all jobs
 
 # Background re-check of stored files against their SHA-256.
 [verify]
@@ -61,3 +63,5 @@ max_rate = 0                 # per second for all of them together, such as "30 
 [backpressure]
 high_water_percent = 80
 low_water_percent = 60
+rolling = true               # fetch torrents larger than the download volume a few files at a time
+copies_per_pair = 1          # files copied at once between two volumes

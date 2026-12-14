@@ -1,5 +1,6 @@
 //! Nunatak daemon library: configuration, database, storage and the HTTP router.
 
+pub mod admin;
 pub mod auth;
 pub mod catalog;
 pub mod config;
@@ -12,6 +13,8 @@ pub mod library;
 pub mod planner;
 pub mod providers;
 pub mod scrub;
+pub mod settings;
+pub mod stats;
 pub mod storage;
 pub mod throttle;
 pub mod vpn;
@@ -63,6 +66,12 @@ pub struct AppState {
     pub pressure: storage::pressure::Shared,
     /// Live changes to the running engine (listen port, hold, rate).
     pub engine_control: Option<engine::PortControl>,
+    /// High- and low-water marks, and whether rolling migration is on.
+    pub backpressure: storage::pressure::Settings,
+    /// Rates and the active seeding set, changeable from the web UI.
+    pub transfers: Arc<settings::TransferSettings>,
+    /// The Pirate Face account's seeding tracker, when a key is set.
+    pub pirateface_tracker: providers::pirateface_account::Tracker,
 }
 
 impl AppState {
@@ -82,7 +91,21 @@ impl AppState {
             download_throttle: Arc::new(throttle::Throttle::default()),
             pressure: storage::pressure::shared(),
             engine_control: None,
+            backpressure: storage::pressure::Settings::default(),
+            transfers: Arc::new(settings::TransferSettings::default()),
+            pirateface_tracker: Default::default(),
         }
+    }
+
+    /// Starts from these transfer settings, usually the config file's.
+    pub fn with_transfers(mut self, file: settings::Transfers) -> Self {
+        self.transfers = Arc::new(settings::TransferSettings::new(file));
+        self
+    }
+
+    pub fn with_backpressure(mut self, settings: storage::pressure::Settings) -> Self {
+        self.backpressure = settings;
+        self
     }
 
     /// Reports VPN status from `status`.
@@ -279,7 +302,16 @@ async fn acquire(
             auth::error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
         Err(e @ AcquireError::Held) => auth::error(StatusCode::CONFLICT, e.to_string()),
+        Err(e @ AcquireError::BadSelection(_)) => {
+            auth::error(StatusCode::BAD_REQUEST, e.to_string())
+        }
         Err(e @ AcquireError::Details(_)) => auth::error(StatusCode::BAD_GATEWAY, e.to_string()),
+        // The web UI offers to accept the terms when it sees `needs_terms`.
+        Err(e @ AcquireError::NeedsTerms { .. }) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string(), "needs_terms": true })),
+        )
+            .into_response(),
         Err(AcquireError::Job(e)) => job_error(e),
     }
 }
@@ -435,6 +467,10 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/jobs/{id}/retry", post(retry_job))
         .nest("/downloads", downloads::admin_routes())
         .merge(library::routes())
+        .merge(admin::routes())
+        .merge(settings::routes())
+        .merge(stats::routes())
+        .merge(providers::pirateface_account::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,

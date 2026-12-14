@@ -1,9 +1,12 @@
 /** A failed API call, with the daemon's own message when it sent one. */
 export class ApiError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** The daemon's JSON answer, when it sent one. */
+  readonly body: Record<string, unknown> | null;
+  constructor(status: number, message: string, body: Record<string, unknown> | null = null) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -29,13 +32,17 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   });
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`.trim();
+    let json: Record<string, unknown> | null = null;
     try {
       const body: unknown = await response.json();
-      if (body && typeof body === "object" && "error" in body && typeof body.error === "string") message = body.error;
+      if (body && typeof body === "object") {
+        json = body as Record<string, unknown>;
+        if ("error" in body && typeof body.error === "string") message = body.error;
+      }
     } catch {
       // Not JSON: keep the status line.
     }
-    throw new ApiError(response.status, message);
+    throw new ApiError(response.status, message, json);
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;

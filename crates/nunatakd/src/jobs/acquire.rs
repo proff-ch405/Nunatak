@@ -14,6 +14,11 @@
 //!
 //! A failed or cancelled job removes the torrent and its files, so a retry
 //! starts clean.
+//!
+//! A request may name files to fetch (see [`super::selection`]); the rest
+//! of the torrent is never written. A torrent larger than every download
+//! volume is fetched a few files at a time and each file moved to the
+//! archive as it completes (see [`super::rolling`]).
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +40,9 @@ pub const KIND: &str = "acquire";
 pub struct AcquireRequest {
     pub provider: String,
     pub external_id: String,
+    /// File patterns to fetch; empty fetches the whole torrent.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +60,12 @@ pub enum AcquireError {
     Details(String),
     #[error("this torrent is already downloaded or seeding")]
     Held,
+    #[error("{0}")]
+    BadSelection(String),
+    /// Pirate Face withholds the magnet until the licence's terms are
+    /// accepted, which only the admin can do.
+    #[error("Pirate Face releases this model only after its licence terms are accepted")]
+    NeedsTerms { repo: String },
     #[error(transparent)]
     Job(#[from] JobError),
 }
@@ -71,6 +85,8 @@ pub enum Stage {
     Download,
     /// Fetching the files over HTTPS after the torrent stalled.
     Http,
+    /// Fetching a few files at a time and moving each to the archive.
+    Rolling,
     Verify,
     Seed,
 }
@@ -102,6 +118,15 @@ pub struct Progress {
     /// Files hardlinked from copies already held, and their bytes.
     pub linked_files: u64,
     pub linked_bytes: u64,
+    /// File priorities were sent to the engine for a selection or a
+    /// rolling migration.
+    pub priorities_set: bool,
+    /// Fetched a few files at a time, each moved to `archive_volume` as it
+    /// completes, because the torrent is larger than any download volume.
+    pub rolling: bool,
+    pub archive_volume: Option<String>,
+    /// Files moved to the archive so far, in a rolling migration.
+    pub files_moved: u64,
 }
 
 /// Who asked for a download.
@@ -121,6 +146,8 @@ pub async fn create(
     req: &AcquireRequest,
     origin: Origin,
 ) -> Result<Job, AcquireError> {
+    let selection =
+        super::selection::Selection::new(req.files.clone()).map_err(AcquireError::BadSelection)?;
     let row = sqlx::query(
         "SELECT l.ready, l.snapshot_id, t.id
          FROM listing l
@@ -152,7 +179,14 @@ pub async fn create(
                     &req.external_id,
                 )
                 .await
-                .map_err(|e| AcquireError::Details(e.to_string()))?
+                .map_err(|e| match e {
+                    crate::providers::pirateface::ItemError::NeedsTerms => {
+                        AcquireError::NeedsTerms {
+                            repo: req.external_id.clone(),
+                        }
+                    }
+                    e => AcquireError::Details(e.to_string()),
+                })?
             }
             _ => false,
         };
@@ -168,11 +202,14 @@ pub async fn create(
         return Err(AcquireError::Held);
     }
 
-    let target = serde_json::json!({
+    let mut target = serde_json::json!({
         "provider": req.provider,
         "external_id": req.external_id,
         "origin": origin,
     });
+    if !selection.is_all() {
+        target["files"] = serde_json::json!(selection);
+    }
     let mut tx = state.pool.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO job (kind, torrent_id, target_json) VALUES (?1, ?2, ?3) RETURNING id",
@@ -223,11 +260,13 @@ pub(crate) struct Target {
     /// Set when the listing covers only part of the snapshot.
     pub subset: Option<String>,
     pub torrent_name: Option<String>,
+    /// The files asked for; all when empty.
+    pub selection: super::selection::Selection,
 }
 
 impl Target {
     /// The engine names torrents by v2 hash when there is one.
-    fn hash(&self) -> &str {
+    pub(crate) fn hash(&self) -> &str {
         self.infohash_v2
             .as_deref()
             .or(self.infohash_v1.as_deref())
@@ -257,7 +296,8 @@ async fn load_target(pool: &SqlitePool, job_id: i64) -> Result<Target, StepError
                 (SELECT sum(f.size) FROM snapshot_file f WHERE f.snapshot_id = l.snapshot_id),
                 t.infohash_v1, t.infohash_v2, t.magnet, l.snapshot_id,
                 coalesce(s.repo_id, t.name, t.infohash_v2, t.infohash_v1),
-                s.repo_type, s.repo_id, s.revision, l.subset, t.name
+                s.repo_type, s.repo_id, s.revision, l.subset, t.name,
+                json_extract(j.target_json, '$.files')
          FROM job j
          JOIN torrent t ON t.id = j.torrent_id
          LEFT JOIN listing l ON l.id = t.listing_id
@@ -286,6 +326,9 @@ async fn load_target(pool: &SqlitePool, job_id: i64) -> Result<Target, StepError
         revision: row.get(10),
         subset: row.get(11),
         torrent_name: row.get(12),
+        selection: super::selection::Selection::from_json(
+            row.get::<Option<String>, _>(13).as_deref(),
+        ),
     })
 }
 
@@ -313,8 +356,9 @@ pub(crate) async fn step(state: &AppState, id: i64) -> Result<Next, StepError> {
     match progress.stage {
         Stage::Reserve => reserve(state, id, &target, &mut progress).await,
         Stage::Add => add(state, id, &target, &mut progress).await,
-        Stage::Download => download(state, id, &mut progress).await,
+        Stage::Download => download(state, id, &target, &mut progress).await,
         Stage::Http => super::fallback::fetch(state, id, &target, &mut progress).await,
+        Stage::Rolling => super::rolling::step(state, id, &target, &mut progress).await,
         Stage::Verify => verify(state, id, &target, &mut progress).await,
         Stage::Seed => Ok(Next::Done),
     }
@@ -339,9 +383,10 @@ async fn reserve(
     target: &Target,
     progress: &mut Progress,
 ) -> Result<Next, StepError> {
-    let size = target.size.ok_or_else(|| {
+    let listed = target.size.ok_or_else(|| {
         StepError::Fail("the catalog does not give this torrent's size yet".into())
     })?;
+    let size = selected_size(&state.pool, target, listed).await?;
 
     // A restart between reserving and saving progress leaves a reservation.
     let existing = sqlx::query(
@@ -352,11 +397,23 @@ async fn reserve(
     .fetch_optional(&state.pool)
     .await?;
     let volume = match existing {
+        Some(row) if progress.rolling => progress
+            .volume
+            .clone()
+            .unwrap_or_else(|| row.get::<String, _>(0)),
         Some(row) => row.get::<String, _>(0),
         // The files are on disk already and counted as used space there.
         None => match volume_with_files(state, target.hash()) {
             Some(v) => v,
-            None => pick_and_reserve(state, id, size, &target.label).await?,
+            None => match super::rolling::plan(state, id, size, &target.label).await? {
+                Some(plan) => {
+                    progress.rolling = true;
+                    progress.archive_volume = Some(plan.archive);
+                    progress.volume = Some(plan.download.clone());
+                    plan.download
+                }
+                None => pick_and_reserve(state, id, size, &target.label).await?,
+            },
         },
     };
     let spec = state
@@ -383,7 +440,9 @@ async fn reserve(
     tracing::info!(job = id, torrent = %target.label, volume = %volume, size, "space reserved");
     progress.volume = Some(volume);
     progress.bytes_total = size;
-    super::crossseed::link_local(state, id, target, progress).await?;
+    if !progress.rolling {
+        super::crossseed::link_local(state, id, target, progress).await?;
+    }
     progress.stage = Stage::Add;
     advance(state, id, progress).await
 }
@@ -430,7 +489,7 @@ pub(crate) async fn pick_and_reserve(
         candidates = open;
     }
     // A torrent larger than every download volume's whole budget can never
-    // be staged. Until rolling migration is built, it downloads straight
+    // be staged. With rolling migration turned off, it downloads straight
     // onto an archive volume instead.
     if candidates.iter().all(|c| c.budget_bytes < size) {
         let archives: Vec<_> = usable
@@ -523,14 +582,21 @@ async fn add(
     progress: &mut Progress,
 ) -> Result<Next, StepError> {
     let (_, _, save_path) = placement(&state.pool, target.torrent_id).await?;
+    let source = source(&state.pool, target).await?;
+    let choosing = !target.selection.is_all() || progress.rolling;
+    // With a .torrent the file list is known at once: hold the torrent
+    // until its priorities are set, so nothing unwanted is written. A
+    // magnet has to run to fetch its metadata first.
+    let paused = choosing && matches!(source, Source::Metainfo { .. });
     let name = state
         .torrents
         .add(AddTorrent {
-            source: source(&state.pool, target).await?,
+            source,
             save_path: save_path.to_string_lossy().into_owned(),
             file_priorities: Vec::new(),
-            seed_mode: progress.seed_mode,
-            paused: false,
+            seed_mode: progress.seed_mode && !choosing,
+            paused,
+            stop_at_metadata: choosing,
         })
         .await
         .map_err(engine_error)?;
@@ -543,15 +609,115 @@ async fn add(
     .await?;
     tracing::info!(job = id, torrent = %target.label, engine_name = %name, "torrent added");
     progress.engine_name = Some(name);
+    progress.priorities_set = false;
     progress.stage = Stage::Download;
     advance(state, id, progress).await
 }
 
-async fn download(state: &AppState, id: i64, progress: &mut Progress) -> Result<Next, StepError> {
+/// The bytes a request will write: the listed size, or for a selection the
+/// selected files' sizes from the catalog, when known.
+async fn selected_size(pool: &SqlitePool, target: &Target, listed: u64) -> Result<u64, StepError> {
+    if target.selection.is_all() {
+        return Ok(listed);
+    }
+    let Some(snapshot) = target.snapshot_id else {
+        return Ok(listed);
+    };
+    let rows = sqlx::query("SELECT path, size FROM snapshot_file WHERE snapshot_id = ?1")
+        .bind(snapshot)
+        .fetch_all(pool)
+        .await?;
+    let sum: u64 = rows
+        .iter()
+        .filter(|r| target.selection.matches(r.get::<&str, _>(0)))
+        .map(|r| u64::try_from(r.get::<i64, _>(1)).unwrap_or(0))
+        .sum();
+    if rows.is_empty() {
+        return Ok(listed);
+    }
+    if sum == 0 {
+        return Err(StepError::Fail("the selection matches no file".into()));
+    }
+    Ok(sum.min(listed))
+}
+
+/// Sends file priorities for a selection or a rolling migration once the
+/// engine knows the file list, and lets the torrent run. Returns false
+/// while the metadata has not arrived.
+async fn set_priorities(
+    state: &AppState,
+    target: &Target,
+    progress: &mut Progress,
+    name: &str,
+) -> Result<bool, StepError> {
+    let files = match state.torrents.files(name).await {
+        Ok(f) => f,
+        Err(EngineError::Refused(_)) => return Ok(false),
+        Err(e) => return Err(engine_error(e)),
+    };
+    let priorities: Vec<u8> = files
+        .iter()
+        .map(|f| {
+            let wanted = !f.pad && target.selection.matches_engine_path(&f.path);
+            // A rolling migration starts every file at 0 and opens a few
+            // at a time.
+            u8::from(wanted && !progress.rolling) * 4
+        })
+        .collect();
+    if !files
+        .iter()
+        .any(|f| !f.pad && target.selection.matches_engine_path(&f.path))
+    {
+        return Err(StepError::Fail(
+            "the selection matches no file in the torrent".into(),
+        ));
+    }
+    state
+        .torrents
+        .request(nunatak_engine_proto::Command::SetFilePriorities {
+            torrent: name.to_owned(),
+            priorities,
+        })
+        .await
+        .map_err(engine_error)?;
+    state
+        .torrents
+        .request(nunatak_engine_proto::Command::Resume {
+            torrent: name.to_owned(),
+        })
+        .await
+        .map_err(engine_error)?;
+    // Record which files are wanted, for serving, moving and counting.
+    let selected = serde_json::to_string(&target.selection).unwrap_or_else(|_| "[]".into());
+    sqlx::query("UPDATE placement SET selected_files_json = ?2 WHERE torrent_id = ?1")
+        .bind(target.torrent_id)
+        .bind((!target.selection.is_all()).then_some(selected))
+        .execute(&state.pool)
+        .await?;
+    progress.priorities_set = true;
+    Ok(true)
+}
+
+async fn download(
+    state: &AppState,
+    id: i64,
+    target: &Target,
+    progress: &mut Progress,
+) -> Result<Next, StepError> {
     let Some(name) = progress.engine_name.clone() else {
         progress.stage = Stage::Add;
         return advance(state, id, progress).await;
     };
+    let choosing = !target.selection.is_all() || progress.rolling;
+    if choosing && !progress.priorities_set {
+        if !set_priorities(state, target, progress, &name).await? {
+            return Ok(Next::Wait);
+        }
+        if progress.rolling {
+            progress.stage = Stage::Rolling;
+        }
+        return advance(state, id, progress).await;
+    }
     let torrents = state.torrents.status().await.map_err(engine_error)?;
     let Some(status) = torrents.into_iter().find(|t| t.torrent == name) else {
         // The engine lost it, for example after losing its resume data.
@@ -590,6 +756,7 @@ async fn download(state: &AppState, id: i64, progress: &mut Progress) -> Result<
     }
     if let Some(fallback) = &state.http_fallback
         && !progress.http
+        && !progress.rolling
         && now.saturating_sub(progress.progress_at.unwrap_or(now)) >= fallback.stall.as_secs()
     {
         tracing::info!(
@@ -693,37 +860,33 @@ async fn verify(
     let (volume_id, volume_path, save_path) = placement(&state.pool, target.torrent_id).await?;
     let files = state.torrents.files(&name).await.map_err(engine_error)?;
     let files: Vec<_> = files.into_iter().filter(|f| !f.pad).collect();
-    progress.files_total = files.len() as u64;
+    progress.files_total = files
+        .iter()
+        .filter(|f| target.selection.matches_engine_path(&f.path))
+        .count() as u64;
     progress.files_verified = 0;
     progress.files_unverified = 0;
     let mut total = 0u64;
 
     for file in &files {
-        total += file.size;
+        let wanted = target.selection.matches_engine_path(&file.path);
+        if wanted {
+            total += file.size;
+        }
         let on_disk = save_path.join(&file.path);
         let rel_path = relative(&volume_path, &on_disk);
         let expected = expected_file(&state.pool, target.snapshot_id, &file.path).await?;
-        let blob_id = expected.as_ref().and_then(|e| e.blob_id);
-        sqlx::query(
-            "INSERT INTO torrent_file (torrent_id, file_index, path, size, blob_id, disk_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (torrent_id, file_index) DO UPDATE SET
-                 path = excluded.path, size = excluded.size,
-                 blob_id = coalesce(excluded.blob_id, torrent_file.blob_id),
-                 disk_path = excluded.disk_path",
+        record_file(
+            &state.pool,
+            target.torrent_id,
+            file,
+            expected.as_ref(),
+            wanted,
         )
-        .bind(target.torrent_id)
-        .bind(i64::from(file.index))
-        .bind(
-            expected
-                .as_ref()
-                .map_or(file.path.as_str(), |e| e.path.as_str()),
-        )
-        .bind(i64::try_from(file.size).unwrap_or(i64::MAX))
-        .bind(blob_id)
-        .bind(&file.path)
-        .execute(&state.pool)
         .await?;
+        if !wanted {
+            continue;
+        }
 
         let Some(Expected {
             path,
@@ -834,6 +997,34 @@ async fn verify(
     Ok(Next::Done)
 }
 
+/// Records one of a torrent's files in `torrent_file`.
+pub(crate) async fn record_file(
+    pool: &SqlitePool,
+    torrent_id: i64,
+    file: &nunatak_engine_proto::FileInfo,
+    expected: Option<&Expected>,
+    wanted: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO torrent_file (torrent_id, file_index, path, size, blob_id, disk_path, wanted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (torrent_id, file_index) DO UPDATE SET
+             path = excluded.path, size = excluded.size,
+             blob_id = coalesce(excluded.blob_id, torrent_file.blob_id),
+             disk_path = excluded.disk_path, wanted = excluded.wanted",
+    )
+    .bind(torrent_id)
+    .bind(i64::from(file.index))
+    .bind(expected.map_or(file.path.as_str(), |e| e.path.as_str()))
+    .bind(i64::try_from(file.size).unwrap_or(i64::MAX))
+    .bind(expected.and_then(|e| e.blob_id))
+    .bind(&file.path)
+    .bind(wanted)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Undoes a failed or cancelled acquire: removes the torrent from the
 /// engine, deletes its files and releases its space. Errors are logged; a
 /// torrent the engine still holds is removed when it next starts.
@@ -873,6 +1064,35 @@ async fn try_clean_up(state: &AppState, job_id: i64) -> Result<(), sqlx::Error> 
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(job = job_id, "cannot delete {}: {e}", save_path.display()),
         }
+        // A rolling download has moved files to the archive already.
+        let progress = load_progress(&state.pool, job_id).await.unwrap_or_default();
+        if progress.rolling
+            && let Some(archive) = progress
+                .archive_volume
+                .as_deref()
+                .and_then(|a| state.volumes.iter().find(|v| v.name == a))
+            && let Some(hash) = save_path.file_name()
+        {
+            let dir = archive.owned_dir().join("torrents").join(hash);
+            match tokio::fs::remove_dir_all(&dir).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(job = job_id, "cannot delete {}: {e}", dir.display()),
+            }
+            let prefix = relative(&archive.path, &dir);
+            sqlx::query(
+                "DELETE FROM replica WHERE rel_path > ?1 || '/' AND rel_path < ?1 || '0'
+                 AND volume_id = (SELECT id FROM volume WHERE name = ?2)",
+            )
+            .bind(&prefix)
+            .bind(&archive.name)
+            .execute(&state.pool)
+            .await?;
+        }
+        sqlx::query("UPDATE torrent_file SET roll = NULL WHERE torrent_id = ?1")
+            .bind(torrent_id)
+            .execute(&state.pool)
+            .await?;
         let incoming = super::fallback::incoming_dir(&volume_path, job_id);
         match tokio::fs::remove_dir_all(&incoming).await {
             Ok(()) => {}
@@ -909,7 +1129,9 @@ pub async fn reconcile(state: &AppState) -> Result<(), String> {
     let running = state.torrents.status().await.map_err(|e| e.to_string())?;
     let rows = sqlx::query(
         "SELECT p.torrent_id, p.engine_name, p.engine_state, p.save_path,
-                t.infohash_v1, t.infohash_v2, t.magnet
+                t.infohash_v1, t.infohash_v2, t.magnet,
+                EXISTS (SELECT 1 FROM torrent_file f WHERE f.torrent_id = p.torrent_id
+                        AND f.wanted = 0)
          FROM placement p JOIN torrent t ON t.id = p.torrent_id",
     )
     .fetch_all(&state.pool)
@@ -939,17 +1161,24 @@ pub async fn reconcile(state: &AppState) -> Result<(), String> {
             let source = source(&state.pool, &target).await.map_err(|e| match e {
                 StepError::Retry(m) | StepError::Fail(m) => m,
             })?;
+            // Seed mode would claim files that were never downloaded.
+            let partial: bool = row.get(7);
+            let paused = partial && matches!(source, Source::Metainfo { .. });
             let name = state
                 .torrents
                 .add(AddTorrent {
                     source,
                     save_path,
                     file_priorities: Vec::new(),
-                    seed_mode: true,
-                    paused: false,
+                    seed_mode: !partial,
+                    paused,
+                    stop_at_metadata: false,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
+            if partial {
+                apply_wanted(state, target.torrent_id, &name).await?;
+            }
             sqlx::query("UPDATE placement SET engine_name = ?2 WHERE torrent_id = ?1")
                 .bind(target.torrent_id)
                 .bind(&name)
@@ -975,6 +1204,7 @@ pub async fn reconcile(state: &AppState) -> Result<(), String> {
                     file_priorities: Vec::new(),
                     seed_mode: false,
                     paused: false,
+                    stop_at_metadata: false,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -999,6 +1229,118 @@ pub async fn reconcile(state: &AppState) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Sets a re-added torrent's file priorities from the files it holds, and
+/// lets it run. A magnet without metadata yet keeps the priorities in its
+/// resume data.
+async fn apply_wanted(state: &AppState, torrent_id: i64, name: &str) -> Result<(), String> {
+    let files = match state.torrents.files(name).await {
+        Ok(f) => f,
+        Err(EngineError::Refused(_)) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let wanted: std::collections::HashSet<i64> = sqlx::query_scalar(
+        "SELECT file_index FROM torrent_file WHERE torrent_id = ?1 AND wanted = 1",
+    )
+    .bind(torrent_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .collect();
+    let priorities = files
+        .iter()
+        .map(|f| u8::from(wanted.contains(&i64::from(f.index))) * 4)
+        .collect();
+    for command in [
+        nunatak_engine_proto::Command::SetFilePriorities {
+            torrent: name.to_owned(),
+            priorities,
+        },
+        nunatak_engine_proto::Command::Resume {
+            torrent: name.to_owned(),
+        },
+    ] {
+        state
+            .torrents
+            .request(command)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// What an engine rebuild did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Rebuilt {
+    /// Torrents removed from the engine and added back.
+    pub torrents: usize,
+    /// Of those, how many the engine was asked to check from disk.
+    pub rechecked: usize,
+}
+
+/// Rebuilds the engine's view from the database: every seeding torrent is
+/// removed from the engine (its files stay, and so does its resume data
+/// only until the engine reports it removed) and added back. With
+/// `recheck`, the engine then reads every piece from disk, for example
+/// after files were changed outside Nunatak. Downloads in progress are left
+/// to their jobs.
+pub async fn rebuild(state: &AppState, recheck: bool) -> Result<Rebuilt, String> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT engine_name FROM placement WHERE engine_state = 'seeding'
+         AND engine_name IS NOT NULL",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for name in &names {
+        match state.torrents.remove(name, false).await {
+            Ok(()) | Err(EngineError::Refused(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    // Removal finishes in the background; wait until the engine has let
+    // go of them, so adding them back starts fresh.
+    for _ in 0..300 {
+        let running = state.torrents.status().await.map_err(|e| e.to_string())?;
+        if !running.iter().any(|t| names.contains(&t.torrent)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    reconcile(state).await?;
+    let mut rechecked = 0;
+    if recheck {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT engine_name FROM placement WHERE engine_state = 'seeding'
+             AND engine_name IS NOT NULL",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        for name in names {
+            state
+                .torrents
+                .request(nunatak_engine_proto::Command::Recheck { torrent: name })
+                .await
+                .map_err(|e| e.to_string())?;
+            rechecked += 1;
+        }
+    }
+    let rebuilt = Rebuilt {
+        torrents: names.len(),
+        rechecked,
+    };
+    audit(
+        &state.pool,
+        "engine.rebuild",
+        "engine",
+        serde_json::json!({ "torrents": rebuilt.torrents, "rechecked": rebuilt.rechecked }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rebuilt)
 }
 
 /// Reconciles every time the engine reports that it is running.

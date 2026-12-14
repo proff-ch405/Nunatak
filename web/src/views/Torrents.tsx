@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, errorText } from "../api";
 import { bytes, rate, words } from "../format";
-import type { CreatedToken, Held, ServedFile } from "../types";
+import type { CreatedToken, Held, Job, ServedFile, Storage } from "../types";
 import { useLoad } from "../useLoad";
 
 /** The folders a link can be limited to: every parent folder of a file. */
@@ -12,6 +12,130 @@ export function folders(files: ServedFile[]): string[] {
     for (let i = 1; i < parts.length; i++) out.add(parts.slice(0, i).join("/"));
   }
   return [...out].sort();
+}
+
+/** A folder of a file tree built from flat paths. */
+export interface TreeNode {
+  name: string;
+  size: number;
+  files: number;
+  dirs: Map<string, TreeNode>;
+  leaves: ServedFile[];
+}
+
+/** Groups flat file paths into folders, with each folder's size and file count. */
+export function buildTree(files: ServedFile[]): TreeNode {
+  const root: TreeNode = { name: "", size: 0, files: 0, dirs: new Map(), leaves: [] };
+  for (const f of files) {
+    const parts = f.path.split("/");
+    let node = root;
+    node.size += f.size;
+    node.files += 1;
+    for (const part of parts.slice(0, -1)) {
+      let next = node.dirs.get(part);
+      if (!next) {
+        next = { name: part, size: 0, files: 0, dirs: new Map(), leaves: [] };
+        node.dirs.set(part, next);
+      }
+      next.size += f.size;
+      next.files += 1;
+      node = next;
+    }
+    node.leaves.push(f);
+  }
+  return root;
+}
+
+/** One folder; its contents are drawn only while it is open, so huge trees stay quick. */
+function Folder({ node, open: startOpen }: { node: TreeNode; open?: boolean }) {
+  const [open, setOpen] = useState(startOpen ?? false);
+  const body = (
+    <ul className="files">
+      {[...node.dirs.values()]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((d) => (
+          <li key={d.name} className="folder">
+            <Folder node={d} />
+          </li>
+        ))}
+      {node.leaves.map((f) => (
+        <li key={f.path}>
+          <span>{f.path.split("/").pop()}</span>
+          <span className="num muted">{bytes(f.size)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+  if (startOpen) return body;
+  return (
+    <>
+      <button type="button" className="link-button" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? "▾" : "▸"} {node.name}/
+      </button>{" "}
+      <span className="muted small">
+        {node.files.toLocaleString()} files, {bytes(node.size)}
+      </span>
+      {open && body}
+    </>
+  );
+}
+
+/** Checking files now, and moving the torrent to another volume. */
+function Upkeep({ torrent, onDone }: { torrent: Held; onDone: () => void }) {
+  const storage = useLoad((s) => api<Storage>("/storage", { signal: s }), "");
+  const [to, setTo] = useState("");
+  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const targets = (storage.data?.volumes ?? []).filter((v) => v.roles.includes("archive") && v.name !== torrent.volume);
+  const ask = async (path: string, body: unknown, done: (j: Job) => string) => {
+    setNotice(null);
+    try {
+      const job = await api<Job>(path, { method: "POST", body });
+      setNotice({ text: done(job), error: false });
+      onDone();
+    } catch (err) {
+      setNotice({ text: errorText(err), error: true });
+    }
+  };
+  return (
+    <div className="inline small">
+      <button
+        type="button"
+        className="quiet"
+        onClick={() => void ask("/verify", { torrent_id: torrent.torrent_id }, (j) => `Checking every file as job ${j.id}. See Jobs.`)}
+      >
+        Check files now
+      </button>
+      {targets.length > 0 && (
+        <>
+          <label>
+            Move to
+            <select value={to} onChange={(e) => setTo(e.target.value)}>
+              <option value="">the archive volume with most room</option>
+              {targets.map((v) => (
+                <option key={v.name} value={v.name}>
+                  {v.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() =>
+              void ask("/migrations", { torrent_id: torrent.torrent_id, to: to || null }, (j) => `Moving it as job ${j.id}. It keeps seeding meanwhile.`)
+            }
+          >
+            Move
+          </button>
+        </>
+      )}
+      {notice && (
+        <p className={notice.error ? "error" : "notice"} role="status">
+          {notice.text}
+        </p>
+      )}
+    </div>
+  );
 }
 
 function LinkMaker({ torrentId }: { torrentId: number }) {
@@ -92,14 +216,7 @@ function LinkMaker({ torrentId }: { torrentId: number }) {
       )}
       <details>
         <summary>Files</summary>
-        <ul className="files">
-          {list.map((f) => (
-            <li key={f.path}>
-              <span>{f.path}</span>
-              <span className="num muted">{bytes(f.size)}</span>
-            </li>
-          ))}
-        </ul>
+        <Folder node={buildTree(list)} open />
       </details>
     </div>
   );
@@ -149,7 +266,12 @@ export function Torrents() {
                 Remove
               </button>
             </div>
-            {open === t.torrent_id && <LinkMaker torrentId={t.torrent_id} />}
+            {open === t.torrent_id && (
+              <>
+                {t.state === "seeding" && <Upkeep torrent={t} onDone={held.reload} />}
+                <LinkMaker torrentId={t.torrent_id} />
+              </>
+            )}
           </li>
         ))}
       </ul>

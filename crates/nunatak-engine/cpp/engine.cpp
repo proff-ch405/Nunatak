@@ -76,6 +76,10 @@ lt::settings_pack make_settings(const SessionConfig& c) {
   pack.set_bool(lt::settings_pack::enable_natpmp, c.natpmp);
   pack.set_int(lt::settings_pack::download_rate_limit, std::max(c.download_rate_limit, 0));
   pack.set_int(lt::settings_pack::upload_rate_limit, std::max(c.upload_rate_limit, 0));
+  // Announce to every tracker, not only the first that answers, so an
+  // account's seeding tracker beside a site's public ones is reached.
+  pack.set_bool(lt::settings_pack::announce_to_all_trackers, true);
+  pack.set_bool(lt::settings_pack::announce_to_all_tiers, true);
   if (c.connections_limit > 0) {
     pack.set_int(lt::settings_pack::connections_limit, c.connections_limit);
   }
@@ -130,6 +134,8 @@ Status to_status(const lt::torrent_status& st, const std::string& name) {
   s.total_wanted_done = st.total_wanted_done;
   s.download_rate = st.download_payload_rate;
   s.upload_rate = st.upload_payload_rate;
+  s.all_time_upload = st.all_time_upload;
+  s.all_time_download = st.all_time_download;
   s.peers = st.num_peers;
   s.seeds = st.num_seeds;
   s.swarm_seeds = st.num_complete;
@@ -241,6 +247,7 @@ rust::String Engine::add_torrent(const AddParams& params) {
   torrents_[name] = h;
   remember(requested, name);
   remember(known, name);
+  if (params.stop_at_metadata && !h.torrent_file()) stop_at_metadata_.insert(name);
   return rust::String(name);
 }
 
@@ -270,6 +277,28 @@ void Engine::set_save_path(rust::Str torrent, rust::Str save_path) {
   find(torrent).move_storage(std::string(save_path), lt::move_flags_t::reset_save_path);
 }
 
+void Engine::rename_file(rust::Str torrent, std::uint32_t index, rust::Str path) {
+  const lt::torrent_handle& h = find(torrent);
+  std::shared_ptr<const lt::torrent_info> ti = h.torrent_file();
+  if (!ti) throw std::runtime_error("the torrent's metadata has not arrived yet");
+  if (static_cast<int>(index) >= ti->files().num_files()) {
+    throw std::out_of_range("no such file index");
+  }
+  h.rename_file(lt::file_index_t(static_cast<int>(index)), std::string(path));
+}
+
+void Engine::add_tracker(rust::Str torrent, rust::Str url) {
+  const lt::torrent_handle& h = find(torrent);
+  const std::string u(url);
+  for (const lt::announce_entry& e : h.trackers()) {
+    if (e.url == u) return;
+  }
+  lt::announce_entry entry(u);
+  // A tier of its own, so it is announced to alongside the others.
+  entry.tier = 0;
+  h.add_tracker(entry);
+}
+
 void Engine::connect_peer(rust::Str torrent, rust::Str ip, std::uint16_t port) {
   const lt::address addr = lt::make_address(std::string(ip));
   find(torrent).connect_peer(lt::tcp::endpoint(addr, port));
@@ -279,6 +308,8 @@ rust::Vec<File> Engine::files(rust::Str torrent) const {
   std::shared_ptr<const lt::torrent_info> ti = find(torrent).torrent_file();
   if (!ti) throw std::runtime_error("the torrent's metadata has not arrived yet");
   const lt::file_storage& fs = ti->files();
+  std::vector<std::int64_t> progress;
+  find(torrent).file_progress(progress, lt::torrent_handle::piece_granularity);
   rust::Vec<File> out;
   out.reserve(static_cast<std::size_t>(fs.num_files()));
   for (lt::file_index_t i : fs.file_range()) {
@@ -287,6 +318,8 @@ rust::Vec<File> Engine::files(rust::Str torrent) const {
     f.path = rust::String(fs.file_path(i));
     f.size = fs.file_size(i);
     f.pad = fs.pad_file_at(i);
+    const auto at = static_cast<std::size_t>(static_cast<int>(i));
+    f.done = at < progress.size() ? progress[at] : 0;
     out.push_back(std::move(f));
   }
   return out;
@@ -343,12 +376,25 @@ void Engine::pop_alerts(rust::Vec<Alert>& alerts, rust::Vec<Status>& statuses) {
       const lt::info_hash_t hashes = m->handle.info_hashes();
       const std::string name = name_of(hashes);
       if (!name.empty()) remember(hashes, name);
+      // Pausing here, while alerts are handled, beats the daemon's next
+      // look by seconds: no piece has been requested yet.
+      if (stop_at_metadata_.erase(name) != 0) m->handle.pause();
       alerts.push_back(make_alert(AlertKind::MetadataReceived, name));
     } else if (auto* c = lt::alert_cast<lt::torrent_checked_alert>(a)) {
       alerts.push_back(make_alert(AlertKind::Checked, name_of(c->handle.info_hashes())));
     } else if (auto* f = lt::alert_cast<lt::file_completed_alert>(a)) {
       Alert out = make_alert(AlertKind::FileCompleted, name_of(f->handle.info_hashes()));
       out.index = static_cast<int>(f->index);
+      alerts.push_back(std::move(out));
+    } else if (auto* r = lt::alert_cast<lt::file_renamed_alert>(a)) {
+      Alert out = make_alert(AlertKind::FileRenamed, name_of(r->handle.info_hashes()),
+                             r->new_name());
+      out.index = static_cast<int>(r->index);
+      alerts.push_back(std::move(out));
+    } else if (auto* r = lt::alert_cast<lt::file_rename_failed_alert>(a)) {
+      Alert out = make_alert(AlertKind::FileRenameFailed, name_of(r->handle.info_hashes()),
+                             r->error.message());
+      out.index = static_cast<int>(r->index);
       alerts.push_back(std::move(out));
     } else if (auto* f = lt::alert_cast<lt::torrent_finished_alert>(a)) {
       alerts.push_back(make_alert(AlertKind::Finished, name_of(f->handle.info_hashes())));

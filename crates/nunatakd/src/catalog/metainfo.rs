@@ -276,6 +276,79 @@ pub fn parse(buf: &[u8]) -> Result<Metainfo, Error> {
     })
 }
 
+/// Where the bencoded value starting at `i` ends.
+fn skip(buf: &[u8], i: usize, depth: usize) -> Result<usize, Error> {
+    if depth > MAX_DEPTH {
+        return Err(Error::Shape("nested too deeply"));
+    }
+    match buf.get(i) {
+        Some(b'i') => buf[i..]
+            .iter()
+            .position(|&b| b == b'e')
+            .map(|n| i + n + 1)
+            .ok_or(Error::Shape("unterminated integer")),
+        Some(b'l' | b'd') => {
+            let mut j = i + 1;
+            while buf.get(j) != Some(&b'e') {
+                if j >= buf.len() {
+                    return Err(Error::Shape("unterminated list"));
+                }
+                j = skip(buf, j, depth + 1)?;
+            }
+            Ok(j + 1)
+        }
+        Some(b'0'..=b'9') => {
+            let colon = buf[i..]
+                .iter()
+                .position(|&b| b == b':')
+                .ok_or(Error::Shape("bad string length"))?;
+            let len: usize = std::str::from_utf8(&buf[i..i + colon])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or(Error::Shape("bad string length"))?;
+            let end = i + colon + 1 + len;
+            if end > buf.len() {
+                return Err(Error::Shape("string runs past the end"));
+            }
+            Ok(end)
+        }
+        _ => Err(Error::Shape("not a bencoded value")),
+    }
+}
+
+/// The info hashes of a `.torrent` file: the SHA-1 of its info dictionary
+/// when it has v1 pieces, and the SHA-256 when it is v2 or hybrid. Hex.
+pub fn info_hashes(buf: &[u8]) -> Result<(Option<String>, Option<String>), Error> {
+    use sha1::{Digest as _, Sha1};
+    use sha2::Sha256;
+    let root = decode(buf)?;
+    let info = root.get("info").ok_or(Error::Shape("no info dictionary"))?;
+    let v1 = info.get("pieces").is_some();
+    let v2 = info.get("meta version").and_then(Value::as_int) == Some(2);
+    // Find the info dictionary's bytes as they are in the file.
+    if buf.first() != Some(&b'd') {
+        return Err(Error::Shape("not a dictionary"));
+    }
+    let mut i = 1;
+    let span = loop {
+        if buf.get(i) == Some(&b'e') || i >= buf.len() {
+            return Err(Error::Shape("no info dictionary"));
+        }
+        let key_end = skip(buf, i, 1)?;
+        let colon = buf[i..key_end].iter().position(|&b| b == b':').unwrap_or(0);
+        let key = &buf[i + colon + 1..key_end];
+        let value_end = skip(buf, key_end, 1)?;
+        if key == b"info" {
+            break &buf[key_end..value_end];
+        }
+        i = value_end;
+    };
+    Ok((
+        v1.then(|| hex(&Sha1::digest(span))),
+        v2.then(|| hex(&Sha256::digest(span))),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +425,18 @@ mod tests {
             small.pieces_root.as_deref(),
             Some("06cda37c12a11489977af27a83283f707815474ac845cc42037205d460d07d25")
         );
+    }
+
+    #[test]
+    fn info_hash_is_taken_over_the_info_bytes() {
+        use sha1::{Digest as _, Sha1};
+        let info = b"d6:lengthi3e4:name1:a12:piece lengthi16384e6:pieces0:e";
+        let mut t = b"d8:announce3:x:y4:info".to_vec();
+        t.extend_from_slice(info);
+        t.push(b'e');
+        let (v1, v2) = info_hashes(&t).unwrap();
+        assert_eq!(v1.unwrap(), hex(&Sha1::digest(info)));
+        assert!(v2.is_none());
+        assert!(info_hashes(b"d4:infoi3e").is_err());
     }
 }

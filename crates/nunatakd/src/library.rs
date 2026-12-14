@@ -123,7 +123,10 @@ pub struct Revision {
 
 async fn snapshot(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match load_snapshot(&state, id).await {
-        Ok(Some(s)) => Json(s).into_response(),
+        Ok(Some(s)) => {
+            crate::stats::record_view(&state.pool, id).await;
+            Json(s).into_response()
+        }
         Ok(None) => error(StatusCode::NOT_FOUND, "no such snapshot"),
         Err(e) => internal("cannot read the snapshot", e),
     }
@@ -139,7 +142,7 @@ pub async fn load_snapshot(state: &AppState, id: i64) -> Result<Option<Snapshot>
                              AND r.state = 'verified')),
                 EXISTS (SELECT 1 FROM intent i WHERE i.snapshot_id = s.id AND i.kind = 'pin'),
                 EXISTS (SELECT 1 FROM intent i WHERE i.snapshot_id = s.id AND i.kind = 'manual'),
-                fw.auto_fetch
+                fw.auto_fetch, fw.file_filter
          FROM snapshot s
          LEFT JOIN follow fw ON fw.repo_type = s.repo_type AND fw.repo_id = s.repo_id
          WHERE s.id = ?1",
@@ -230,6 +233,7 @@ pub async fn load_snapshot(state: &AppState, id: i64) -> Result<Option<Snapshot>
             repo_type: repo_type.clone(),
             repo_id: repo_id.clone(),
             auto_fetch,
+            file_filter: filter_from(row.get(11)),
             created_at: None,
         }),
         repo_type,
@@ -454,13 +458,23 @@ pub struct Follow {
     pub repo_id: String,
     #[serde(default)]
     pub auto_fetch: bool,
+    /// File patterns automatic downloads fetch; empty for every file.
+    #[serde(default)]
+    pub file_filter: Vec<String>,
     #[serde(default, skip_deserializing)]
     pub created_at: Option<String>,
 }
 
+fn filter_from(text: Option<String>) -> Vec<String> {
+    crate::jobs::selection::Selection::from_json(text.as_deref())
+        .patterns()
+        .to_vec()
+}
+
 async fn follows(State(state): State<AppState>) -> Response {
     let rows = sqlx::query(
-        "SELECT repo_type, repo_id, auto_fetch, created_at FROM follow ORDER BY repo_id, repo_type",
+        "SELECT repo_type, repo_id, auto_fetch, created_at, file_filter FROM follow
+         ORDER BY repo_id, repo_type",
     )
     .fetch_all(&state.pool)
     .await;
@@ -471,6 +485,7 @@ async fn follows(State(state): State<AppState>) -> Response {
                     repo_type: r.get(0),
                     repo_id: r.get(1),
                     auto_fetch: r.get(2),
+                    file_filter: filter_from(r.get(4)),
                     created_at: r.get(3),
                 })
                 .collect::<Vec<_>>(),
@@ -500,13 +515,21 @@ async fn follow(State(state): State<AppState>, Json(f): Json<Follow>) -> Respons
     if let Err(r) = check_repo(&f.repo_type, &f.repo_id) {
         return r;
     }
+    let filter = match crate::jobs::selection::Selection::new(f.file_filter.clone()) {
+        Ok(s) => s,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e),
+    };
+    let filter_json =
+        (!filter.is_all()).then(|| serde_json::to_string(&filter).unwrap_or_else(|_| "[]".into()));
     let result = sqlx::query(
-        "INSERT INTO follow (repo_type, repo_id, auto_fetch) VALUES (?1, ?2, ?3)
-         ON CONFLICT (repo_type, repo_id) DO UPDATE SET auto_fetch = excluded.auto_fetch",
+        "INSERT INTO follow (repo_type, repo_id, auto_fetch, file_filter) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (repo_type, repo_id) DO UPDATE SET
+             auto_fetch = excluded.auto_fetch, file_filter = excluded.file_filter",
     )
     .bind(&f.repo_type)
     .bind(&f.repo_id)
     .bind(f.auto_fetch)
+    .bind(filter_json)
     .execute(&state.pool)
     .await;
     if let Err(e) = result {
@@ -517,7 +540,7 @@ async fn follow(State(state): State<AppState>, Json(f): Json<Follow>) -> Respons
         "admin",
         "follow.set",
         &format!("{}/{}", f.repo_type, f.repo_id),
-        serde_json::json!({ "auto_fetch": f.auto_fetch }),
+        serde_json::json!({ "auto_fetch": f.auto_fetch, "file_filter": filter }),
     )
     .await
     {

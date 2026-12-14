@@ -52,7 +52,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = AppState::new(pool, volumes)
         .with_auth(nunatakd::auth::Auth::new(config.cookie_secure))
         .with_planner(file.planner.clone())
-        .with_download_rate(file.downloads.max_rate);
+        .with_download_rate(file.downloads.max_rate)
+        .with_transfers(nunatakd::settings::Transfers::from_file(
+            &file.engine,
+            &file.downloads,
+        ));
     if file.huggingface.fallback {
         // Only needed for gated repositories whose terms the user accepted
         // on Hugging Face. Never logged.
@@ -114,8 +118,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Pirate Face sync is turned off in the config file");
     }
     if file.pirateface.enabled {
-        match nunatakd::providers::pirateface::Client::new(&file.pirateface.url) {
-            Ok(client) => state = state.with_pirateface(client),
+        // Optional, from the environment only, and never logged.
+        let key = nunatakd::providers::pirateface::Key::from_env();
+        match nunatakd::providers::pirateface::Client::new(&file.pirateface.url).and_then(|c| {
+            match key {
+                Some(k) => c.with_key(k),
+                None => Ok(c),
+            }
+        }) {
+            Ok(client) => {
+                if client.has_key() {
+                    tracing::info!("Pirate Face: using the account key from the environment");
+                }
+                state = state.with_pirateface(client);
+            }
             Err(e) => tracing::error!("Pirate Face: {e}"),
         }
         if file.pirateface.index && engine.is_some() {
@@ -128,8 +144,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("Pirate Face index: needs the torrent engine, which is turned off");
         }
     }
+    state = state.with_backpressure(file.backpressure);
     nunatakd::jobs::acquire::spawn_reconciler(&state);
-    nunatakd::jobs::seeding::spawn(&state, file.engine.max_active_seeds);
+    nunatakd::settings::load_saved(&state)
+        .await
+        .map_err(|e| format!("cannot read saved settings: {e}"))?;
+    nunatakd::jobs::seeding::spawn(&state);
+    nunatakd::stats::spawn(&state);
+    nunatakd::providers::pirateface_account::spawn(&state);
+    nunatakd::providers::openface::spawn_heartbeat(&state, &file.openface);
     nunatakd::storage::pressure::spawn(&state, file.backpressure);
     tokio::spawn(nunatakd::scrub::run(state.clone(), file.verify.clone()));
     nunatakd::planner::load_saved(&state)

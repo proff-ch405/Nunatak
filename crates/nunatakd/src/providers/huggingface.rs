@@ -77,6 +77,8 @@ pub struct Settings {
     pub url: String,
     pub fallback: bool,
     pub stall_minutes: u64,
+    /// Files fetched from one host at once, across all jobs.
+    pub downloads_per_host: u8,
 }
 
 impl Default for Settings {
@@ -85,6 +87,7 @@ impl Default for Settings {
             url: DEFAULT_URL.to_owned(),
             fallback: true,
             stall_minutes: 30,
+            downloads_per_host: 4,
         }
     }
 }
@@ -135,6 +138,7 @@ pub struct Client {
     download: reqwest::Client,
     base: Url,
     token: Option<String>,
+    limits: std::sync::Arc<http::HostLimits>,
 }
 
 impl Client {
@@ -145,7 +149,14 @@ impl Client {
             download: http::download_client().map_err(|e| e.to_string())?,
             base,
             token: None,
+            limits: std::sync::Arc::new(http::HostLimits::new(4)),
         })
+    }
+
+    /// At most `per_host` downloads to one host at a time.
+    pub fn with_downloads_per_host(mut self, per_host: u8) -> Self {
+        self.limits = std::sync::Arc::new(http::HostLimits::new(usize::from(per_host)));
+        self
     }
 
     /// Sends `token` with every request, for gated repositories.
@@ -323,6 +334,17 @@ impl Client {
             read += n as u64;
         }
         if have < size {
+            // Redirects to a CDN are followed by the client; the limit is
+            // on the host we ask.
+            let host = url.host_str().unwrap_or_default().to_owned();
+            let _slot = self
+                .limits
+                .enter(&host)
+                .await
+                .map_err(|left| FetchError::Status {
+                    status: 429,
+                    retry_after: Some(left),
+                })?;
             let mut req = self.download.get(url);
             if let Some(t) = &self.token {
                 req = req.bearer_auth(t);
@@ -345,9 +367,14 @@ impl Client {
                 401 | 403 => return Err(DownloadError::Hf(HfError::Gated)),
                 404 => return Err(DownloadError::Hf(HfError::NotFound)),
                 code => {
+                    let retry_after = http::retry_after(resp.headers());
+                    if code == 429 || code == 503 {
+                        self.limits
+                            .back_off(&host, retry_after.unwrap_or(http::DEFAULT_BACK_OFF));
+                    }
                     return Err(DownloadError::Hf(HfError::Fetch(FetchError::Status {
                         status: code,
-                        retry_after: None,
+                        retry_after,
                     })));
                 }
             }

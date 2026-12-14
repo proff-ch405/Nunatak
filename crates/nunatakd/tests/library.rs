@@ -435,3 +435,77 @@ async fn the_event_stream_names_what_changed() {
     let resp = s.app.clone().oneshot(anon).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn transfer_settings_apply_at_once_and_survive_a_restart() {
+    let s = setup().await;
+    let (_, v) = s.call("GET", "/api/v1/settings/transfers", None).await;
+    assert_eq!(v["saved"], false);
+    assert_eq!(v["settings"]["max_active_seeds"], 0);
+
+    let (status, _) = s
+        .call(
+            "PUT",
+            "/api/v1/settings/transfers",
+            Some(json!({"max_active_seeds": 1_000_000})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = s
+        .call(
+            "PUT",
+            "/api/v1/settings/transfers",
+            Some(json!({"download_rate_limit": "ten"})),
+        )
+        .await;
+    assert!(status.is_client_error());
+
+    let body = json!({
+        "download_rate_limit": "20 MB",
+        "upload_rate_limit": 5_000_000,
+        "max_active_seeds": 3,
+        "client_max_rate": "1 MB",
+    });
+    let (status, v) = s
+        .call("PUT", "/api/v1/settings/transfers", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["saved"], true);
+    assert_eq!(v["settings"]["download_rate_limit"], 20_000_000);
+    assert_eq!(s.state.download_throttle.rate(), 1_000_000);
+    assert_eq!(s.state.transfers.get().max_active_seeds, 3);
+
+    // A restart applies the saved values, to the engine too.
+    let (control, live) = nunatakd::engine::PortControl::new();
+    let restarted = AppState::new(s.state.pool.clone(), vec![])
+        .with_engine_control(control)
+        .with_transfers(nunatakd::settings::Transfers::default());
+    nunatakd::settings::load_saved(&restarted).await.unwrap();
+    assert_eq!(live.borrow().rates, Some((20_000_000, 5_000_000)));
+    assert_eq!(restarted.download_throttle.rate(), 1_000_000);
+
+    let (_, v) = s.call("DELETE", "/api/v1/settings/transfers", None).await;
+    assert_eq!(v["saved"], false);
+    assert_eq!(s.state.download_throttle.rate(), 0);
+}
+
+#[tokio::test]
+async fn stats_start_at_zero_and_views_count() {
+    let s = setup().await;
+    let (status, v) = s.call("GET", "/api/v1/stats", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["uploaded_bytes"], 0);
+    assert!(v["ratio"].is_null());
+    assert_eq!(v["moves"], json!([]));
+    let id = s.snapshot_id('b').await;
+    s.call("GET", &format!("/api/v1/snapshots/{id}"), None)
+        .await;
+    s.call("GET", &format!("/api/v1/snapshots/{id}"), None)
+        .await;
+    let views: i64 = sqlx::query_scalar("SELECT views FROM snapshot_usage WHERE snapshot_id = ?1")
+        .bind(id)
+        .fetch_one(&s.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(views, 2);
+}

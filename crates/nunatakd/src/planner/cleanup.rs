@@ -14,13 +14,16 @@ use crate::storage::ledger;
 pub async fn held(pool: &SqlitePool) -> Result<Vec<HeldItem>, sqlx::Error> {
     let rows = sqlx::query(concat!(
         "SELECT p.torrent_id, pr.name, l.external_id, s.repo_id, v.name,
-                (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = t.id),
+                (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = t.id AND f.wanted = 1),
                 l.id IS NULL OR l.stale_count > 0 OR t.superseded_by IS NOT NULL,
                 EXISTS (SELECT 1 FROM job j WHERE j.torrent_id = t.id
                         AND j.state IN ('queued', 'running')),
                 l.tier, l.seeders, l.slice_min_seeders,
                 ",
         crate::intents_sql!(),
+        ",
+         (SELECT u.served_count FROM snapshot_usage u WHERE u.snapshot_id = s.id),
+         (SELECT u.views FROM snapshot_usage u WHERE u.snapshot_id = s.id)",
         "
          FROM placement p
          JOIN torrent t ON t.id = p.torrent_id
@@ -55,7 +58,10 @@ pub async fn held(pool: &SqlitePool) -> Result<Vec<HeldItem>, sqlx::Error> {
                         .split(',')
                         .filter_map(Intent::parse)
                         .max(),
-                    usage: 0.0,
+                    usage: crate::stats::usage_score(
+                        row.get::<Option<i64>, _>(12).unwrap_or(0),
+                        row.get::<Option<i64>, _>(13).unwrap_or(0),
+                    ),
                     bytes_to_fetch: 0,
                 },
             }
@@ -84,7 +90,7 @@ pub enum RemoveError {
 pub async fn remove(state: &AppState, torrent_id: i64) -> Result<u64, RemoveError> {
     let row = sqlx::query(
         "SELECT p.engine_name, p.save_path, p.volume_id, v.path,
-                (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = p.torrent_id)
+                (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = p.torrent_id AND f.wanted = 1)
          FROM placement p JOIN volume v ON v.id = p.volume_id
          WHERE p.torrent_id = ?1 AND p.engine_state = 'seeding'
            AND NOT EXISTS (SELECT 1 FROM job j WHERE j.torrent_id = p.torrent_id

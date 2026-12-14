@@ -128,7 +128,7 @@ pub async fn files(state: &AppState, scope: &Scope) -> Result<Vec<ServedFile>, s
          FROM torrent_file f
          JOIN placement p ON p.torrent_id = f.torrent_id AND p.engine_state = 'seeding'
          LEFT JOIN blob b ON b.id = f.blob_id
-         WHERE f.torrent_id = ?1
+         WHERE f.torrent_id = ?1 AND f.wanted = 1
          ORDER BY f.file_index",
     )
     .bind(scope.torrent_id)
@@ -456,6 +456,12 @@ async fn file(
         return error(StatusCode::NOT_FOUND, "no such file in this download");
     };
     let name = path.rsplit('/').next().unwrap_or("download").to_owned();
+    // A file fetched in pieces counts once, for its first piece.
+    let whole = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|r| r.trim_start_matches("bytes=").starts_with("0-"));
     let mut resp = match ServeFile::new(disk).oneshot(req).await {
         Ok(r) => r.into_response(),
         Err(e) => match e {},
@@ -473,6 +479,15 @@ async fn file(
     }
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+    if resp.status().is_success() {
+        let sent = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        crate::stats::record_served(&state.pool, scope.torrent_id, sent, whole).await;
+    }
     let (parts, body) = resp.into_parts();
     Response::from_parts(parts, state.download_throttle.body(body))
 }
@@ -516,6 +531,7 @@ async fn archive(State(state): State<AppState>, Path(token): Path<String>) -> Re
             |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.',
             "_",
         );
+    crate::stats::record_served(&state.pool, scope.torrent_id, length, true).await;
     (
         [
             (header::CONTENT_TYPE, "application/zip".to_owned()),

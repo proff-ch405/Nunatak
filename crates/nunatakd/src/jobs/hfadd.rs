@@ -577,6 +577,7 @@ async fn handoff(
     let req = acquire::AcquireRequest {
         provider: PROVIDER.to_owned(),
         external_id: target.external_id.clone(),
+        files: Vec::new(),
     };
     match acquire::create(state, &req, Origin::Manual).await {
         Ok(job) => {

@@ -175,7 +175,21 @@ pub struct Status {
     pub last_error: Option<String>,
     /// Every torrent is paused because the VPN is down.
     pub held: bool,
+    /// Recent files the engine could not move (newest last), for the jobs
+    /// that asked.
+    pub rename_failures: Vec<RenameFailure>,
 }
+
+/// A file the engine could not move to where it was asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenameFailure {
+    pub torrent: String,
+    pub index: u32,
+    pub message: String,
+}
+
+/// How many rename failures `Status` keeps.
+const RENAME_FAILURES_KEPT: usize = 200;
 
 impl Status {
     pub fn new(state: State) -> Self {
@@ -187,6 +201,7 @@ impl Status {
             restarts: 0,
             last_error: None,
             held: false,
+            rename_failures: Vec::new(),
         }
     }
 }
@@ -360,6 +375,9 @@ pub struct Live {
     /// A lower download rate than the config file's, bytes per second,
     /// while the archive is behind.
     pub download_limit: Option<u64>,
+    /// Download and upload rates set from the web UI, replacing the config
+    /// file's. Bytes per second; 0 for none.
+    pub rates: Option<(u64, u64)>,
 }
 
 /// Changes the engine's listen port or holds its torrents while it runs,
@@ -397,6 +415,16 @@ impl PortControl {
 
     pub fn held(&self) -> bool {
         self.0.borrow().hold
+    }
+
+    /// Replaces the config file's download and upload rates, or goes back
+    /// to them with None.
+    pub fn set_rates(&self, rates: Option<(u64, u64)>) {
+        self.0.send_if_modified(|l| {
+            let changed = l.rates != rates;
+            l.rates = rates;
+            changed
+        });
     }
 
     /// Holds downloads to `limit` bytes per second, or lifts that with None.
@@ -484,6 +512,10 @@ async fn supervise(
             None => settings.clone(),
         };
         s.hold = live.hold;
+        if let Some((down, up)) = live.rates {
+            s.download_rate_limit = down;
+            s.upload_rate_limit = up;
+        }
         if let Some(limit) = live.download_limit {
             s.download_rate_limit = match s.download_rate_limit {
                 0 => limit,
@@ -620,6 +652,13 @@ async fn watch_engine(
                 Ok(Event::ListenFailed { message, .. }) => {
                     tracing::warn!("torrent engine cannot listen: {message}");
                     status.send_modify(|s| s.last_error = Some(message));
+                }
+                Ok(Event::FileRenameFailed { torrent, index, message }) => {
+                    status.send_modify(|s| {
+                        s.rename_failures.push(RenameFailure { torrent, index, message });
+                        let extra = s.rename_failures.len().saturating_sub(RENAME_FAILURES_KEPT);
+                        s.rename_failures.drain(..extra);
+                    });
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

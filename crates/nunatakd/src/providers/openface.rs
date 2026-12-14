@@ -11,6 +11,13 @@
 //!
 //! Attestations are kept in the stored record but not verified yet (see
 //! docs/architecture.md, section 3). Tier is not covered by any signature.
+//!
+//! **Seeding reports** (`[openface] heartbeat = true`, off by default): every
+//! five minutes Nunatak tells `POST /api/v1/swarm/heartbeat` which OpenFace
+//! torrents it seeds and which it is still downloading, under a random peer
+//! ID kept in the database, the way OpenFace's own seeder does. This shares
+//! the address the request comes from and what is held, which is why it is
+//! opt-in. Nothing is sent while the VPN is down.
 
 use std::time::Duration;
 
@@ -277,6 +284,27 @@ impl Client {
         })
     }
 
+    /// Sends a seeding report. Returns how many catalog entries it matched.
+    pub async fn heartbeat(&self, body: &Value) -> Result<u64, FetchError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/swarm/heartbeat", self.base))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(FetchError::Status {
+                status: status.as_u16(),
+                retry_after: None,
+            });
+        }
+        let bytes = resp.bytes().await?;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        Ok(answer["matched_entries"].as_u64().unwrap_or(0))
+    }
+
     /// Fetches the catalog, or `NotModified` if `etag` still matches.
     pub async fn fetch_catalog(&self, etag: Option<&str>) -> Result<Fetched, FetchError> {
         let mut req = self.http.get(format!("{}{CATALOG_PATH}", self.base));
@@ -394,6 +422,10 @@ pub struct Settings {
     pub url: String,
     /// Minutes between catalog checks. At least 10.
     pub interval_minutes: u64,
+    /// Report what is seeded to OpenFace. Off by default.
+    pub heartbeat: bool,
+    /// A free-form region for the report, such as "eu"; may be empty.
+    pub region: String,
 }
 
 impl Default for Settings {
@@ -402,8 +434,123 @@ impl Default for Settings {
             enabled: true,
             url: DEFAULT_URL.into(),
             interval_minutes: 60,
+            heartbeat: false,
+            region: String::new(),
         }
     }
+}
+
+/// Minutes between seeding reports, as OpenFace's seeder sends them.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Most info hashes in one report, well inside OpenFace's 1 MiB limit.
+const MAX_REPORTED: usize = 5000;
+const PEER_ID_KEY: &str = "openface_peer_id";
+
+/// This node's peer ID for seeding reports: random, made once, kept.
+pub async fn peer_id(pool: &SqlitePool) -> Result<String, sqlx::Error> {
+    if let Some(v) =
+        sqlx::query_scalar::<_, String>("SELECT value_json FROM setting WHERE key = ?1")
+            .bind(PEER_ID_KEY)
+            .fetch_optional(pool)
+            .await?
+        && let Ok(id) = serde_json::from_str::<String>(&v)
+    {
+        return Ok(id);
+    }
+    let mut raw = [0u8; 6];
+    getrandom::fill(&mut raw).expect("the operating system provides random bytes");
+    let id = format!(
+        "nunatak-{}",
+        raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    sqlx::query(
+        "INSERT INTO setting (key, value_json) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(PEER_ID_KEY)
+    .bind(serde_json::to_string(&id).expect("a string serializes"))
+    .execute(pool)
+    .await?;
+    // Another task may have made one first.
+    let v: String = sqlx::query_scalar("SELECT value_json FROM setting WHERE key = ?1")
+        .bind(PEER_ID_KEY)
+        .fetch_one(pool)
+        .await?;
+    Ok(serde_json::from_str(&v).unwrap_or(id))
+}
+
+/// The report: v2 info hashes of OpenFace torrents seeding here, and those
+/// still downloading. None when there is nothing to report.
+pub async fn heartbeat_body(
+    pool: &SqlitePool,
+    peer_id: &str,
+    region: &str,
+) -> Result<Option<Value>, sqlx::Error> {
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT DISTINCT t.infohash_v2, coalesce(p.engine_state, '') = 'seeding'
+         FROM placement p JOIN torrent t ON t.id = p.torrent_id
+         WHERE t.infohash_v2 IS NOT NULL AND t.infohash_v2 IN (
+             SELECT t2.infohash_v2 FROM torrent t2
+             JOIN listing l ON l.id = t2.listing_id JOIN provider pr ON pr.id = l.provider_id
+             WHERE pr.name = ?1)
+         ORDER BY t.infohash_v2",
+    )
+    .bind(KIND)
+    .fetch_all(pool)
+    .await?;
+    let (seeding, syncing): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.1);
+    let take = |v: Vec<(String, bool)>| -> Vec<String> {
+        v.into_iter().map(|r| r.0).take(MAX_REPORTED).collect()
+    };
+    let (seeding, syncing) = (take(seeding), take(syncing));
+    if seeding.is_empty() && syncing.is_empty() {
+        return Ok(None);
+    }
+    let mut body = serde_json::json!({
+        "peer_id": peer_id,
+        "region": region,
+        "infohashes": seeding,
+    });
+    if !syncing.is_empty() {
+        body["syncing_infohashes"] = serde_json::json!(syncing);
+    }
+    Ok(Some(body))
+}
+
+/// Sends seeding reports every five minutes, when turned on.
+pub fn spawn_heartbeat(state: &crate::AppState, settings: &Settings) {
+    if !settings.enabled || !settings.heartbeat {
+        return;
+    }
+    let client = match Client::new(&settings.url) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("OpenFace: cannot build HTTP client: {e}");
+            return;
+        }
+    };
+    let state = state.clone();
+    let region = settings.region.clone();
+    tracing::info!("OpenFace: seeding reports are on");
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(HEARTBEAT_EVERY).await;
+            if state.vpn.borrow().held {
+                continue;
+            }
+            let body = match peer_id(&state.pool).await {
+                Ok(id) => heartbeat_body(&state.pool, &id, &region).await,
+                Err(e) => Err(e),
+            };
+            match body {
+                Ok(Some(body)) => match client.heartbeat(&body).await {
+                    Ok(matched) => tracing::debug!(matched, "OpenFace: seeding report sent"),
+                    Err(e) => tracing::warn!("OpenFace: seeding report failed: {e}"),
+                },
+                Ok(None) => {}
+                Err(e) => tracing::warn!("OpenFace: cannot build the seeding report: {e}"),
+            }
+        }
+    });
 }
 
 impl Settings {

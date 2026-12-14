@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,8 @@ class Engine {
   void recheck_torrent(rust::Str torrent);
   void set_file_priorities(rust::Str torrent, rust::Slice<const std::uint8_t> priorities);
   void set_save_path(rust::Str torrent, rust::Str save_path);
+  void rename_file(rust::Str torrent, std::uint32_t index, rust::Str path);
+  void add_tracker(rust::Str torrent, rust::Str url);
   void connect_peer(rust::Str torrent, rust::Str ip, std::uint16_t port);
   rust::Vec<File> files(rust::Str torrent) const;
   rust::Vec<Status> statuses() const;
@@ -61,6 +64,8 @@ class Engine {
   // Hex v1 and v2 hashes to names, for alerts. Entries stay until libtorrent
   // reports the torrent removed, so that alert can still be named.
   std::map<std::string, std::string> names_;
+  // Magnet links to pause when their metadata arrives, by name.
+  std::set<std::string> stop_at_metadata_;
   // Messages raised outside alert handling, reported with the next alerts.
   std::vector<std::string> notices_;
 };

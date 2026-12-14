@@ -181,6 +181,8 @@ export interface Follow {
   repo_type: string;
   repo_id: string;
   auto_fetch: boolean;
+  /** File patterns automatic downloads fetch; empty for every file. */
+  file_filter?: string[];
   created_at?: string | null;
 }
 
@@ -268,4 +270,37 @@ export interface PlannerSettingsView {
   settings: PlannerSettings;
   file: PlannerSettings;
   saved: boolean;
+}
+
+/** Rates and the active seeding set, from `/settings/transfers`. Bytes per second; 0 for none. */
+export interface Transfers {
+  download_rate_limit: number;
+  upload_rate_limit: number;
+  max_active_seeds: number;
+  client_max_rate: number;
+}
+
+export interface TransfersView {
+  settings: Transfers;
+  file: Transfers;
+  saved: boolean;
+}
+
+export interface StatsMove {
+  job_id: number;
+  state: string;
+  label: string;
+  progress: Record<string, unknown> | null;
+}
+
+/** What Nunatak gave back and what is moving, from `/stats`. */
+export interface Stats {
+  uploaded_bytes: number;
+  downloaded_bytes: number;
+  ratio: number | null;
+  served_count: number;
+  served_bytes: number;
+  top: { torrent_id: number; label: string; uploaded_bytes: number; downloaded_bytes: number }[];
+  moves: StatsMove[];
+  rolling: StatsMove[];
 }

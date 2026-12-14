@@ -40,9 +40,30 @@ fn sha(data: &[u8]) -> String {
         .collect()
 }
 
+#[derive(Default)]
 struct FakeTorrent {
     save_path: PathBuf,
     complete: bool,
+    /// Per file; None means every file.
+    priorities: Option<Vec<u8>>,
+    /// Files moved with RenameFile, to absolute paths.
+    renamed: HashMap<usize, PathBuf>,
+    paused: bool,
+}
+
+impl FakeTorrent {
+    fn location(&self, i: usize, path: &str) -> PathBuf {
+        self.renamed
+            .get(&i)
+            .cloned()
+            .unwrap_or_else(|| self.save_path.join(path))
+    }
+
+    fn wanted(&self, i: usize) -> bool {
+        self.priorities
+            .as_ref()
+            .is_none_or(|p| p.get(i).copied().unwrap_or(0) > 0)
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +75,11 @@ struct FakeEngine {
     adds: Mutex<Vec<(String, bool)>>,
     rechecks: Mutex<Vec<String>>,
     up: Mutex<bool>,
+    priority_sets: Mutex<Vec<Vec<u8>>>,
+    renames: Mutex<Vec<String>>,
+    /// What every torrent reports as uploaded since it was added.
+    uploaded: Mutex<u64>,
+    trackers: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeEngine {
@@ -73,25 +99,54 @@ impl FakeEngine {
         }
     }
 
-    fn files_present(&self, save_path: &std::path::Path) -> bool {
-        self.files
-            .iter()
-            .all(|(path, data)| std::fs::read(save_path.join(path)).ok().as_ref() == Some(data))
-    }
-
     fn finish(&self) {
         *self.stalled.lock().unwrap() = false;
         let mut torrents = self.torrents.lock().unwrap();
         for t in torrents.values_mut() {
-            if !t.complete {
-                self.write_files(&t.save_path);
-                t.complete = true;
-            }
+            self.materialize(t);
         }
     }
 
-    fn total(&self) -> u64 {
-        self.files.iter().map(|(_, d)| d.len() as u64).sum()
+    /// "Downloads" every wanted file of a running torrent, unless stalled,
+    /// and works out whether it is complete.
+    fn materialize(&self, t: &mut FakeTorrent) {
+        let stalled = *self.stalled.lock().unwrap();
+        for (i, (path, data)) in self.files.iter().enumerate() {
+            if !t.wanted(i) {
+                continue;
+            }
+            let at = t.location(i, path);
+            if !stalled && !t.paused && std::fs::read(&at).ok().as_ref() != Some(data) {
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(&at, data).unwrap();
+            }
+        }
+        t.complete = self.done(t) == self.wanted_total(t);
+    }
+
+    fn wanted_total(&self, t: &FakeTorrent) -> u64 {
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| t.wanted(*i))
+            .map(|(_, (_, d))| d.len() as u64)
+            .sum()
+    }
+
+    fn file_done(&self, t: &FakeTorrent, i: usize) -> u64 {
+        let (path, data) = &self.files[i];
+        if std::fs::read(t.location(i, path)).ok().as_ref() == Some(data) {
+            data.len() as u64
+        } else {
+            0
+        }
+    }
+
+    fn done(&self, t: &FakeTorrent) -> u64 {
+        (0..self.files.len())
+            .filter(|i| t.wanted(*i))
+            .map(|i| self.file_done(t, i))
+            .sum()
     }
 }
 
@@ -121,19 +176,16 @@ impl TorrentEngine for FakeEngine {
                         .unwrap()
                         .push((name.clone(), add.seed_mode));
                     let save_path = PathBuf::from(&add.save_path);
+                    let mut torrents = self.torrents.lock().unwrap();
+                    let t = torrents.entry(name.clone()).or_insert(FakeTorrent {
+                        save_path,
+                        paused: add.paused || add.stop_at_metadata,
+                        priorities: (!add.file_priorities.is_empty())
+                            .then(|| add.file_priorities.clone()),
+                        ..FakeTorrent::default()
+                    });
                     // Like a recheck: files already on disk count.
-                    let complete = !*self.stalled.lock().unwrap() || self.files_present(&save_path);
-                    if complete {
-                        self.write_files(&save_path);
-                    }
-                    self.torrents
-                        .lock()
-                        .unwrap()
-                        .entry(name.clone())
-                        .or_insert(FakeTorrent {
-                            save_path,
-                            complete,
-                        });
+                    self.materialize(t);
                     Response::Added { torrent: name }
                 }
                 Command::Remove {
@@ -148,9 +200,10 @@ impl TorrentEngine for FakeEngine {
                     Response::Done
                 }
                 Command::Files { torrent } => {
-                    if !self.torrents.lock().unwrap().contains_key(&torrent) {
+                    let torrents = self.torrents.lock().unwrap();
+                    let Some(t) = torrents.get(&torrent) else {
                         return Err(EngineError::Refused("no such torrent".into()));
-                    }
+                    };
                     Response::Files {
                         files: self
                             .files
@@ -158,19 +211,83 @@ impl TorrentEngine for FakeEngine {
                             .enumerate()
                             .map(|(i, (path, data))| FileInfo {
                                 index: i as u32,
-                                path: path.clone(),
+                                path: t
+                                    .renamed
+                                    .get(&i)
+                                    .map_or_else(|| path.clone(), |p| p.to_string_lossy().into()),
                                 size: data.len() as u64,
                                 pad: false,
+                                done: self.file_done(t, i),
                             })
                             .collect(),
                     }
+                }
+                Command::SetFilePriorities {
+                    torrent,
+                    priorities,
+                } => {
+                    self.priority_sets.lock().unwrap().push(priorities.clone());
+                    let mut torrents = self.torrents.lock().unwrap();
+                    let t = torrents
+                        .get_mut(&torrent)
+                        .ok_or_else(|| EngineError::Refused("no such torrent".into()))?;
+                    t.priorities = Some(priorities);
+                    self.materialize(t);
+                    Response::Done
+                }
+                Command::Resume { torrent } => {
+                    let mut torrents = self.torrents.lock().unwrap();
+                    let t = torrents
+                        .get_mut(&torrent)
+                        .ok_or_else(|| EngineError::Refused("no such torrent".into()))?;
+                    t.paused = false;
+                    self.materialize(t);
+                    Response::Done
+                }
+                Command::RenameFile {
+                    torrent,
+                    index,
+                    path,
+                } => {
+                    // Like libtorrent: rename, or copy and delete across
+                    // filesystems; a file not there yet only changes name.
+                    let mut torrents = self.torrents.lock().unwrap();
+                    let t = torrents
+                        .get_mut(&torrent)
+                        .ok_or_else(|| EngineError::Refused("no such torrent".into()))?;
+                    let i = index as usize;
+                    let from = t.location(i, &self.files[i].0);
+                    let to = if std::path::Path::new(&path).is_absolute() {
+                        PathBuf::from(&path)
+                    } else {
+                        t.save_path.join(&path)
+                    };
+                    if from.exists() && from != to {
+                        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                        if std::fs::rename(&from, &to).is_err() {
+                            std::fs::copy(&from, &to).unwrap();
+                            std::fs::remove_file(&from).unwrap();
+                        }
+                    }
+                    if to == t.save_path.join(&self.files[i].0) {
+                        t.renamed.remove(&i);
+                    } else {
+                        t.renamed.insert(i, to);
+                    }
+                    self.renames.lock().unwrap().push(path);
+                    self.materialize(t);
+                    Response::Done
                 }
                 Command::Status => Response::Status {
                     torrents: self
                         .torrents
                         .lock()
                         .unwrap()
-                        .iter()
+                        .iter_mut()
+                        .map(|(name, t)| {
+                            self.materialize(t);
+                            (name, t)
+                        })
                         .map(|(name, t)| TorrentStatus {
                             torrent: name.clone(),
                             name: "model".into(),
@@ -182,8 +299,8 @@ impl TorrentEngine for FakeEngine {
                             paused: false,
                             has_metadata: true,
                             progress_ppm: if t.complete { 1_000_000 } else { 0 },
-                            total_wanted: self.total(),
-                            total_wanted_done: if t.complete { self.total() } else { 0 },
+                            total_wanted: self.wanted_total(t),
+                            total_wanted_done: self.done(t),
                             download_rate: 0,
                             upload_rate: 0,
                             peers: 1,
@@ -192,6 +309,8 @@ impl TorrentEngine for FakeEngine {
                             swarm_peers: None,
                             error: None,
                             save_path: t.save_path.to_string_lossy().into_owned(),
+                            all_time_upload: *self.uploaded.lock().unwrap(),
+                            all_time_download: 0,
                         })
                         .collect(),
                 },
@@ -222,6 +341,13 @@ impl TorrentEngine for FakeEngine {
                         torrent: MADE.to_owned(),
                         metainfo: base64::engine::general_purpose::STANDARD.encode(info),
                     }
+                }
+                Command::AddTracker { torrent, url } => {
+                    if !self.torrents.lock().unwrap().contains_key(&torrent) {
+                        return Err(EngineError::Refused("no such torrent".into()));
+                    }
+                    self.trackers.lock().unwrap().push((torrent, url));
+                    Response::Done
                 }
                 Command::Recheck { torrent } => {
                     // Like libtorrent: damaged pieces are fetched again.
@@ -599,6 +725,7 @@ async fn reconcile_restores_seeding_torrents_and_drops_strangers() {
         FakeTorrent {
             save_path: s.volume.path().join("elsewhere"),
             complete: true,
+            ..FakeTorrent::default()
         },
     );
     acquire::reconcile(&s.state).await.unwrap();
@@ -863,7 +990,14 @@ async fn a_full_archive_leaves_the_torrent_seeding_and_waits() {
 
 #[tokio::test]
 async fn a_torrent_larger_than_the_download_volume_goes_straight_to_the_archive() {
-    let s = setup_with(1000, Some(1_000_000), content(), &listed_ok()).await;
+    let mut s = setup_with(1000, Some(1_000_000), content(), &listed_ok()).await;
+    s.state = s
+        .state
+        .clone()
+        .with_backpressure(nunatakd::storage::pressure::Settings {
+            rolling: false,
+            ..Default::default()
+        });
     let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
         .await
         .unwrap();
@@ -1683,4 +1817,520 @@ async fn a_full_download_volume_holds_new_downloads_until_the_archive_catches_up
     assert!(s.state.pressure.borrow().volumes.is_empty());
     let job = settle(&s.state, id).await;
     assert_eq!(job.state, "succeeded", "{:?}", job.error);
+}
+
+/// Four 300-byte files, so a 1000-byte download volume (high water 800)
+/// holds two at a time.
+fn four_parts() -> Vec<(String, Vec<u8>)> {
+    (0..4u8)
+        .map(|i| (format!("model/part{i}.bin"), vec![i + 1; 300]))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_torrent_larger_than_the_download_volume_rolls_onto_the_archive() {
+    let parts = four_parts();
+    let listed: Vec<(String, Vec<u8>)> = parts
+        .iter()
+        .map(|(p, d)| (p.trim_start_matches("model/").to_owned(), d.clone()))
+        .collect();
+    let listed: Vec<(&str, &[u8])> = listed
+        .iter()
+        .map(|(p, d)| (p.as_str(), d.as_slice()))
+        .collect();
+    let s = setup_with(1000, Some(1_000_000), parts.clone(), &listed).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{job:?}");
+    let progress = job.progress.unwrap();
+    assert_eq!(progress["rolling"], true);
+    assert_eq!(progress["files_moved"], 4);
+    assert_eq!(progress["files_verified"], 4);
+
+    // Every file is on the archive, none on the download volume.
+    let archive = s.archive.as_ref().unwrap().path();
+    for (path, data) in &parts {
+        let at = archive.join("nunatak/torrents").join(V2).join(path);
+        assert_eq!(&std::fs::read(&at).unwrap(), data, "{}", at.display());
+    }
+    assert!(!s.volume.path().join("nunatak/torrents").join(V2).exists());
+    let held = acquire::held(&s.state).await.unwrap();
+    assert_eq!(held[0].volume, "bulk");
+    assert_eq!(held[0].state.as_deref(), Some("seeding"));
+    assert_eq!(
+        scalar(&s.state, "SELECT count(*) FROM reservation").await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM replica r JOIN volume v ON v.id = r.volume_id
+             WHERE v.name = 'bulk' AND r.state = 'verified'"
+        )
+        .await,
+        4
+    );
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT used_bytes FROM volume WHERE name = 'bulk'"
+        )
+        .await,
+        1200
+    );
+    // Files open in turn: two at first, as many as fit below high water.
+    let sets = s.engine.priority_sets.lock().unwrap().clone();
+    assert!(
+        sets.iter()
+            .any(|set| set.iter().filter(|&&p| p > 0).count() == 2),
+        "{sets:?}"
+    );
+    // Four moves by absolute path, then each named relative to the archive
+    // folder again.
+    let renames = s.engine.renames.lock().unwrap().clone();
+    assert_eq!(renames.iter().filter(|p| p.starts_with('/')).count(), 4);
+    assert_eq!(renames.len(), 8);
+    // Already on the archive: nothing to move afterwards.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        scalar(&s.state, "SELECT count(*) FROM job WHERE kind = 'migrate'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_file_too_large_to_stage_downloads_straight_onto_the_archive() {
+    let s = setup_with(1000, Some(1_000_000), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{job:?}");
+    let archive = s.archive.as_ref().unwrap().path();
+    let weights = archive
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(weights).unwrap().len(), 5000);
+    assert_eq!(acquire::held(&s.state).await.unwrap()[0].volume, "bulk");
+}
+
+#[tokio::test]
+async fn a_selection_fetches_only_the_chosen_files() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let req: acquire::AcquireRequest = serde_json::from_value(serde_json::json!({
+        "provider": "pirateface",
+        "external_id": "org/model@v1",
+        "files": ["config.json"],
+    }))
+    .unwrap();
+    let job = acquire::create(&s.state, &req, acquire::Origin::Manual)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{job:?}");
+    let progress = job.progress.unwrap();
+    assert_eq!(progress["files_total"], 1);
+    assert_eq!(progress["files_verified"], 1);
+    assert_eq!(progress["bytes_total"], 8);
+
+    let dir = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model");
+    assert!(dir.join("config.json").exists());
+    assert!(!dir.join("weights.bin").exists());
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM torrent_file WHERE wanted = 0"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT used_bytes FROM volume WHERE name = 'main'"
+        )
+        .await,
+        8
+    );
+    let sets = s.engine.priority_sets.lock().unwrap().clone();
+    assert_eq!(sets, vec![vec![4, 0]]);
+    // Downloads only offer what is there.
+    let id = acquire::held(&s.state).await.unwrap()[0].torrent_id;
+    let files = nunatakd::downloads::files(
+        &s.state,
+        &nunatakd::downloads::Scope {
+            torrent_id: id,
+            prefix: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 1);
+}
+
+#[tokio::test]
+async fn a_selection_that_matches_nothing_is_refused() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let req: acquire::AcquireRequest = serde_json::from_value(serde_json::json!({
+        "provider": "pirateface",
+        "external_id": "org/model@v1",
+        "files": ["nothing-here/"],
+    }))
+    .unwrap();
+    let job = acquire::create(&s.state, &req, acquire::Origin::Manual)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "failed");
+    assert!(job.error.unwrap().contains("matches no file"));
+    let bad: Result<acquire::AcquireRequest, _> = serde_json::from_value(serde_json::json!({
+        "provider": "pirateface",
+        "external_id": "org/model@v1",
+        "files": ["../x"],
+    }));
+    let err = acquire::create(&s.state, &bad.unwrap(), acquire::Origin::Manual)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, acquire::AcquireError::BadSelection(_)));
+}
+
+#[tokio::test]
+async fn a_check_on_request_finds_a_damaged_file_and_the_next_passes() {
+    use nunatakd::jobs::verify;
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let torrent = acquire::held(&s.state).await.unwrap()[0].torrent_id;
+
+    // Damage one file: the check fails and asks the engine to recheck,
+    // which (in the fake) writes the good bytes back.
+    let weights = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model/weights.bin");
+    std::fs::write(&weights, vec![0u8; 5000]).unwrap();
+    let id = verify::queue(&s.state, torrent).await.unwrap();
+    let job = settle(&s.state, id).await;
+    assert_eq!(job.state, "failed", "{job:?}");
+    assert!(job.error.unwrap().contains("1 of 2 files did not match"));
+    assert_eq!(s.engine.rechecks.lock().unwrap().len(), 1);
+
+    let again = verify::queue_all(&s.state).await.unwrap();
+    assert_eq!(again, 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let list = jobs::list(&s.state.pool, &Default::default())
+        .await
+        .unwrap();
+    let latest = list.iter().find(|j| j.kind == "verify").unwrap();
+    let latest = settle(&s.state, latest.id).await;
+    assert_eq!(latest.state, "succeeded", "{latest:?}");
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM replica WHERE state = 'verified'"
+        )
+        .await,
+        2
+    );
+    assert!(matches!(
+        verify::queue(&s.state, 999).await,
+        Err(verify::QueueError::NotHeld(999))
+    ));
+}
+
+#[tokio::test]
+async fn a_move_on_request_checks_the_target_volume() {
+    use nunatakd::jobs::migrate::{self, RequestError};
+    let s = setup_with(1_000_000, Some(1_000_000), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    // Wait for the automatic move to the archive.
+    for _ in 0..200 {
+        if acquire::held(&s.state).await.unwrap()[0].volume == "bulk" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let torrent = acquire::held(&s.state).await.unwrap()[0].torrent_id;
+    assert!(matches!(
+        migrate::request(&s.state, torrent, Some("main")).await,
+        Err(RequestError::BadVolume(m)) if m.contains("does not take archived data")
+    ));
+    assert!(matches!(
+        migrate::request(&s.state, torrent, Some("bulk")).await,
+        Err(RequestError::BadVolume(m)) if m.contains("already on bulk")
+    ));
+    assert!(matches!(
+        migrate::request(&s.state, torrent, None).await,
+        Err(RequestError::BadVolume(_))
+    ));
+    assert!(matches!(
+        migrate::request(&s.state, torrent, Some("nope")).await,
+        Err(RequestError::BadVolume(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_engine_rebuild_adds_every_seeding_torrent_back() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let adds_before = s.engine.adds.lock().unwrap().len();
+    let r = acquire::rebuild(&s.state, true).await.unwrap();
+    assert_eq!(r.torrents, 1);
+    assert_eq!(r.rechecked, 1);
+    let adds = s.engine.adds.lock().unwrap().clone();
+    assert_eq!(adds.len(), adds_before + 1);
+    assert_eq!(adds.last().unwrap(), &(V2.to_owned(), true));
+    assert_eq!(s.engine.rechecks.lock().unwrap().len(), 1);
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM audit_log WHERE action = 'engine.rebuild'"
+        )
+        .await,
+        1
+    );
+}
+
+// Manual adds
+
+fn import(body: serde_json::Value) -> nunatakd::jobs::import::ImportRequest {
+    serde_json::from_value(body).unwrap()
+}
+
+#[tokio::test]
+async fn a_magnet_no_catalog_lists_is_looked_up_then_downloaded() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let hash = "4".repeat(40);
+    let job = nunatakd::jobs::import::create(
+        &s.state,
+        &import(serde_json::json!({ "magnet": format!("magnet:?xt=urn:btih:{hash}&dn=x") })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(job.kind, "import");
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    let handed = job.progress.unwrap()["acquire_job"].as_i64().unwrap();
+    let acquired = settle(&s.state, handed).await;
+    assert_eq!(acquired.state, "succeeded", "{:?}", acquired.error);
+    // Listed without hashes: the engine's piece check is all there is.
+    assert_eq!(acquired.progress.unwrap()["files_unverified"], 2);
+    let row = sqlx::query(
+        "SELECT s.repo_id, l.size_bytes FROM listing l JOIN provider p ON p.id = l.provider_id
+         JOIN snapshot s ON s.id = l.snapshot_id WHERE p.name = 'manual'",
+    )
+    .fetch_one(&s.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>(0), "manual/model");
+    assert_eq!(row.get::<i64, _>(1), 5008);
+    // Added once for the metadata, once to download.
+    let adds = s.engine.adds.lock().unwrap().clone();
+    assert_eq!(adds.len(), 2);
+    let weights = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(&hash)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(weights).unwrap().len(), 5000);
+}
+
+#[tokio::test]
+async fn a_magnet_a_catalog_lists_uses_that_listing() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job =
+        nunatakd::jobs::import::create(&s.state, &import(serde_json::json!({ "magnet": V1 })))
+            .await
+            .unwrap();
+    assert_eq!(job.kind, "acquire");
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    assert_eq!(job.progress.unwrap()["files_verified"], 2);
+}
+
+#[tokio::test]
+async fn a_torrent_file_is_listed_and_downloaded() {
+    use base64::Engine as _;
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let info = "d5:filesld6:lengthi8e4:pathl11:config.jsoneed6:lengthi5000e4:pathl11:weights.bineee4:name5:model12:piece lengthi16384e6:pieces0:e";
+    let torrent = format!("d4:info{info}e");
+    let data = base64::engine::general_purpose::STANDARD.encode(&torrent);
+    let req = import(serde_json::json!({ "torrent": data, "files": ["weights.bin"] }));
+    let job = nunatakd::jobs::import::create(&s.state, &req)
+        .await
+        .unwrap();
+    assert_eq!(job.kind, "acquire");
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    assert_eq!(
+        s.engine.priority_sets.lock().unwrap().clone(),
+        vec![vec![0, 4]]
+    );
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM torrent WHERE metainfo IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    // The same file again is refused.
+    assert!(matches!(
+        nunatakd::jobs::import::create(&s.state, &req).await,
+        Err(nunatakd::jobs::import::ImportError::Acquire(
+            acquire::AcquireError::Held
+        ))
+    ));
+    let bad = import(serde_json::json!({ "torrent": "bm90IGEgdG9ycmVudA==" }));
+    assert!(matches!(
+        nunatakd::jobs::import::create(&s.state, &bad).await,
+        Err(nunatakd::jobs::import::ImportError::Bad(_))
+    ));
+}
+
+#[tokio::test]
+async fn files_on_a_volume_are_made_into_a_torrent_and_seeded_in_place() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    *s.engine.stalled.lock().unwrap() = true;
+    let folder = s.volume.path().join("drop/model");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("config.json"), b"{\"a\": 1}").unwrap();
+    std::fs::write(folder.join("weights.bin"), vec![7u8; 5000]).unwrap();
+
+    for (body, why) in [
+        (
+            serde_json::json!({"volume": "main", "path": "../x"}),
+            "leaves the volume",
+        ),
+        (
+            serde_json::json!({"volume": "main", "path": "nunatak/torrents"}),
+            "own folder",
+        ),
+        (
+            serde_json::json!({"volume": "nope", "path": "drop"}),
+            "no such volume",
+        ),
+        (
+            serde_json::json!({"volume": "main", "path": "drop/none"}),
+            "missing",
+        ),
+        (
+            serde_json::json!({"volume": "main", "path": "drop", "magnet": V1}),
+            "two sources",
+        ),
+    ] {
+        assert!(
+            matches!(
+                nunatakd::jobs::import::create(&s.state, &import(body)).await,
+                Err(nunatakd::jobs::import::ImportError::Bad(_))
+            ),
+            "{why}"
+        );
+    }
+
+    let req = import(serde_json::json!({"volume": "main", "path": "drop/model"}));
+    let job = nunatakd::jobs::import::create(&s.state, &req)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    let handed = job.progress.unwrap()["acquire_job"].as_i64().unwrap();
+    let acquired = settle(&s.state, handed).await;
+    assert_eq!(acquired.state, "succeeded", "{:?}", acquired.error);
+    assert_eq!(acquired.progress.unwrap()["files_verified"], 2);
+
+    // Linked, not moved: the originals stay.
+    let placed = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(MADE)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(&placed).unwrap(), vec![7u8; 5000]);
+    assert!(folder.join("weights.bin").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(
+            std::fs::metadata(&placed).unwrap().ino(),
+            std::fs::metadata(folder.join("weights.bin")).unwrap().ino()
+        );
+    }
+}
+
+#[tokio::test]
+async fn uploads_add_up_across_engine_restarts_and_downloads_count_as_usage() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+
+    *s.engine.uploaded.lock().unwrap() = 5000;
+    assert_eq!(
+        nunatakd::stats::record_transfers(&s.state).await.unwrap(),
+        1
+    );
+    // Reported again unchanged: nothing more is added.
+    nunatakd::stats::record_transfers(&s.state).await.unwrap();
+    // The engine restarted without its totals and counts from 0 again.
+    *s.engine.uploaded.lock().unwrap() = 1000;
+    nunatakd::stats::record_transfers(&s.state).await.unwrap();
+    assert_eq!(
+        scalar(&s.state, "SELECT uploaded_bytes FROM torrent").await,
+        6000
+    );
+
+    let torrent_id = scalar(&s.state, "SELECT id FROM torrent").await;
+    nunatakd::stats::record_served(&s.state.pool, torrent_id, 5000, true).await;
+    nunatakd::stats::record_served(&s.state.pool, torrent_id, 100, false).await;
+    assert_eq!(
+        scalar(&s.state, "SELECT served_count FROM snapshot_usage").await,
+        1
+    );
+    assert_eq!(
+        scalar(&s.state, "SELECT served_bytes FROM snapshot_usage").await,
+        5100
+    );
+    let held = nunatakd::planner::cleanup::held(&s.state.pool)
+        .await
+        .unwrap();
+    assert!(held[0].signals.usage > 0.0);
+}
+
+#[tokio::test]
+async fn the_seeding_tracker_goes_on_pirate_face_torrents() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let url = "http://seed.example:6970/k3y/announce";
+    let sent = nunatakd::providers::pirateface_account::add_tracker_to_held(&s.state, url)
+        .await
+        .unwrap();
+    assert_eq!(sent, 1);
+    assert_eq!(
+        s.engine.trackers.lock().unwrap().clone(),
+        vec![(V2.to_owned(), url.to_owned())]
+    );
 }

@@ -403,6 +403,7 @@ pub async fn sync_once(
             file_priorities: Vec::new(),
             seed_mode: false,
             paused: false,
+            stop_at_metadata: false,
         })
         .await?;
     sqlx::query(

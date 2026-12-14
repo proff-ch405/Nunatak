@@ -70,6 +70,23 @@ pub enum Command {
         torrent: String,
         save_path: String,
     },
+    /// Moves one file to `path`, relative to the save path or absolute.
+    /// libtorrent renames the file, copying it when a rename across
+    /// filesystems fails, and keeps seeding it from there. The reply comes
+    /// at once; [`Event::FileRenamed`] or [`Event::FileRenameFailed`]
+    /// follows, and [`Command::Files`] shows the new path.
+    RenameFile {
+        torrent: String,
+        index: u32,
+        path: String,
+    },
+    /// Adds a tracker to a torrent, on top of those it has. Adding one it
+    /// already has does nothing. The URL can hold an account key (Pirate
+    /// Face's seeding tracker), so it is never logged on either side.
+    AddTracker {
+        torrent: String,
+        url: String,
+    },
     /// Connects to a peer directly, without waiting for trackers or the DHT.
     ConnectPeer {
         torrent: String,
@@ -161,6 +178,10 @@ pub struct AddTorrent {
     pub seed_mode: bool,
     #[serde(default)]
     pub paused: bool,
+    /// Pause a magnet link's torrent as soon as its metadata arrives,
+    /// before it fetches any piece, so file priorities can be set first.
+    #[serde(default)]
+    pub stop_at_metadata: bool,
 }
 
 /// Where a torrent's metadata comes from.
@@ -252,6 +273,17 @@ pub enum Event {
         torrent: String,
         index: u32,
     },
+    /// A file moved after [`Command::RenameFile`].
+    FileRenamed {
+        torrent: String,
+        index: u32,
+        path: String,
+    },
+    FileRenameFailed {
+        torrent: String,
+        index: u32,
+        message: String,
+    },
     /// Every wanted piece is downloaded and verified.
     Finished {
         torrent: String,
@@ -281,6 +313,9 @@ pub struct FileInfo {
     /// Padding files align files to pieces in hybrid torrents. They are
     /// never written to disk.
     pub pad: bool,
+    /// Bytes of the file downloaded and verified so far.
+    #[serde(default)]
+    pub done: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +354,12 @@ pub struct TorrentStatus {
     /// The folder the torrent's files are in.
     #[serde(default)]
     pub save_path: String,
+    /// Payload bytes uploaded and downloaded since the torrent was first
+    /// added, kept across restarts in the engine's resume data.
+    #[serde(default)]
+    pub all_time_upload: u64,
+    #[serde(default)]
+    pub all_time_download: u64,
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { bytes, percent, words } from "./format";
-import { folders } from "./views/Torrents";
+import { buildTree, folders } from "./views/Torrents";
 import { doneBytes, summary } from "./views/Jobs";
 import { detailText } from "./views/Audit";
+import { fileBase64 } from "./acquire";
 import { intentWords } from "./acquire";
 import type { Job } from "./types";
 
@@ -62,5 +63,57 @@ describe("audit and intents", () => {
   });
   it("names intents in words", () => {
     expect(intentWords(["pin", "follow"])).toBe("pinned, followed");
+  });
+});
+
+describe("buildTree", () => {
+  it("groups files into folders with sizes and counts", () => {
+    const tree = buildTree([
+      { path: "config.json", size: 10, sha256: null },
+      { path: "onnx/model.onnx", size: 100, sha256: null },
+      { path: "onnx/fp16/model.onnx", size: 50, sha256: null },
+    ]);
+    expect(tree.size).toBe(160);
+    expect(tree.files).toBe(3);
+    expect(tree.leaves.map((f) => f.path)).toEqual(["config.json"]);
+    const onnx = tree.dirs.get("onnx")!;
+    expect(onnx.size).toBe(150);
+    expect(onnx.files).toBe(2);
+    expect(onnx.dirs.get("fp16")!.leaves.length).toBe(1);
+  });
+});
+
+describe("fileBase64", () => {
+  it("encodes bytes, including ones above 127", async () => {
+    const blob = new Blob([new Uint8Array([0, 255, 100, 58])]);
+    expect(await fileBase64(blob)).toBe("AP9kOg==");
+  });
+});
+
+describe("moveText", () => {
+  it("says how far a move or rolling download has got", async () => {
+    const { moveText } = await import("./views/Overview");
+    const m = (state: string, progress: Record<string, unknown> | null) => ({ job_id: 1, state, label: "x", progress });
+    expect(moveText(m("queued", null))).toBe("waiting");
+    expect(moveText(m("running", { files_total: 4, files_moved: 1, rolling: true }))).toBe(
+      "1 of 4 files moved to the archive",
+    );
+    expect(moveText(m("running", { bytes_total: 200, bytes_done: 50 }))).toMatch(/^25% of /);
+  });
+});
+
+describe("startDownload", () => {
+  it("says when licence terms must be accepted first", async () => {
+    const { vi } = await import("vitest");
+    const { startDownload } = await import("./acquire");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "terms first", needs_terms: true }), { status: 403 })),
+    );
+    const row = { provider: "pirateface", external_id: "x", repo_id: "org/model", subset: null } as never;
+    const n = await startDownload(row, ["a.bin"]);
+    expect(n.error).toBe(true);
+    expect(n.terms).toEqual({ repo: "org/model", files: ["a.bin"] });
+    vi.unstubAllGlobals();
   });
 });

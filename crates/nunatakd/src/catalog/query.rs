@@ -32,8 +32,45 @@ pub struct CatalogQuery {
     pub infohash: Option<String>,
     /// Only listings whose snapshot has a file with this SHA-256.
     pub sha256: Option<String>,
+    /// Only listings with a file in this format, such as `gguf` or
+    /// `safetensors`: the provider's format, or else the file extension.
+    pub format: Option<String>,
+    /// Only listings at least this many bytes.
+    pub min_size: Option<i64>,
+    /// Only listings at most this many bytes.
+    pub max_size: Option<i64>,
+    pub sort: Sort,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+}
+
+/// The order of a page of listings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+    /// By repository and part.
+    #[default]
+    Repo,
+    /// Fewest seeders first: the listings most at risk.
+    Seeders,
+    /// Most seeders first.
+    MostSeeders,
+    /// Largest first.
+    Size,
+    /// Smallest first.
+    Smallest,
+}
+
+impl Sort {
+    fn as_str(self) -> &'static str {
+        match self {
+            Sort::Repo => "repo",
+            Sort::Seeders => "seeders",
+            Sort::MostSeeders => "most_seeders",
+            Sort::Size => "size",
+            Sort::Smallest => "smallest",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -92,7 +129,13 @@ macro_rules! filter {
       AND (?13 IS NULL OR EXISTS (SELECT 1 FROM torrent it WHERE it.listing_id = l.id
                                   AND (it.infohash_v1 = lower(?13) OR it.infohash_v2 = lower(?13))))
       AND (?14 IS NULL OR EXISTS (SELECT 1 FROM snapshot_file sf JOIN blob b ON b.id = sf.blob_id
-                                  WHERE sf.snapshot_id = s.id AND b.sha256 = lower(?14)))"
+                                  WHERE sf.snapshot_id = s.id AND b.sha256 = lower(?14)))
+      AND (?15 IS NULL OR EXISTS (SELECT 1 FROM snapshot_file ff WHERE ff.snapshot_id = s.id
+                                  AND (lower(ff.format) = lower(?15)
+                                       OR lower(ff.path) LIKE '%.' || lower(?15))))
+      AND (?16 IS NULL OR l.size_bytes >= ?16)
+      AND (?17 IS NULL OR l.size_bytes <= ?17)
+      AND ?18 IS NOT NULL"
     };
 }
 
@@ -121,6 +164,10 @@ pub async fn list(pool: &SqlitePool, query: &CatalogQuery) -> Result<CatalogPage
     .bind(&query.revision)
     .bind(&query.infohash)
     .bind(&query.sha256)
+    .bind(query.format.as_deref().map(|f| f.trim_start_matches('.')))
+    .bind(query.min_size)
+    .bind(query.max_size)
+    .bind(query.sort.as_str())
     .fetch_one(pool)
     .await?
     .get(0);
@@ -135,7 +182,13 @@ pub async fn list(pool: &SqlitePool, query: &CatalogQuery) -> Result<CatalogPage
         crate::intents_sql!(),
         " AS intents",
         filter!(),
-        " ORDER BY s.repo_id, l.subset, l.id LIMIT ?6 OFFSET ?7"
+        " ORDER BY
+            CASE ?18 WHEN 'seeders' THEN coalesce(l.seeders, 1 << 40)
+                     WHEN 'most_seeders' THEN -coalesce(l.seeders, -1)
+                     WHEN 'size' THEN -coalesce(l.size_bytes, 0)
+                     WHEN 'smallest' THEN coalesce(l.size_bytes, 1 << 62)
+                     ELSE 0 END,
+            s.repo_id, l.subset, l.id LIMIT ?6 OFFSET ?7"
     ))
     .bind(&query.q)
     .bind(repo_type)
@@ -151,6 +204,10 @@ pub async fn list(pool: &SqlitePool, query: &CatalogQuery) -> Result<CatalogPage
     .bind(&query.revision)
     .bind(&query.infohash)
     .bind(&query.sha256)
+    .bind(query.format.as_deref().map(|f| f.trim_start_matches('.')))
+    .bind(query.min_size)
+    .bind(query.max_size)
+    .bind(query.sort.as_str())
     .fetch_all(pool)
     .await?;
 

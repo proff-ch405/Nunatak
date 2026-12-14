@@ -46,6 +46,7 @@ services:
     environment:
       GLUETUN_API_KEY: ${GLUETUN_API_KEY:?set GLUETUN_API_KEY in .env}
       HF_TOKEN: ${HF_TOKEN:-}
+      PIRATEFACE_KEY: ${PIRATEFACE_KEY:-}
       NUNATAK_COOKIE_SECURE: ${NUNATAK_COOKIE_SECURE:-false}
     volumes:
       # Database and config: local storage, never a network share.

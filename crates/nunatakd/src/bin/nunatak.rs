@@ -52,6 +52,29 @@ enum Command {
         /// Follow the repository and download new revisions.
         #[arg(long)]
         follow: bool,
+        /// Only these files, folders (ending in /) or patterns such as
+        /// '*Q4_K_M*'. Repeat for more. Also applies to followed revisions.
+        #[arg(long = "file", value_name = "PATTERN")]
+        files: Vec<String>,
+    },
+    /// Add what no provider lists: a .torrent file, or files already on a
+    /// volume (made into a torrent and seeded where they are, by hardlink).
+    /// For a magnet link or info hash, use `add`.
+    Import {
+        /// A .torrent file to download.
+        #[arg(long, conflicts_with = "volume")]
+        torrent: Option<std::path::PathBuf>,
+        /// The volume holding PATH.
+        #[arg(long, requires = "path")]
+        volume: Option<String>,
+        /// A folder or file inside the volume, relative to its root.
+        path: Option<String>,
+        /// List it as a dataset rather than a model.
+        #[arg(long)]
+        dataset: bool,
+        /// Only these files of a .torrent. Repeat for more.
+        #[arg(long = "file", value_name = "PATTERN")]
+        files: Vec<String>,
     },
     /// Torrents held here.
     Torrents,
@@ -71,6 +94,25 @@ enum Command {
         #[arg(long)]
         now: bool,
     },
+    /// Move a held torrent to another volume (default: the archive volume
+    /// with the most room).
+    Migrate {
+        torrent: i64,
+        /// The volume to move it to.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Check a held torrent's files against their SHA-256 now.
+    Verify {
+        /// The torrent; leave out with --all.
+        torrent: Option<i64>,
+        /// Check every seeding torrent.
+        #[arg(long, conflicts_with = "torrent")]
+        all: bool,
+    },
+    /// The torrent engine.
+    #[command(subcommand)]
+    Engine(EngineCommand),
     /// Make a download link for a held torrent.
     Link {
         torrent: i64,
@@ -80,6 +122,17 @@ enum Command {
         /// Hours until it expires (default a week).
         #[arg(long)]
         hours: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EngineCommand {
+    /// Remove every seeding torrent from the engine and add it back from
+    /// Nunatak's records, for example after the engine lost its state.
+    Rebuild {
+        /// Then have the engine read every piece from disk again.
+        #[arg(long)]
+        recheck: bool,
     },
 }
 
@@ -319,7 +372,14 @@ fn print_rows(items: &[Value]) {
     }
 }
 
-async fn add(api: &Api, query: &str, hf: bool, pin: bool, follow: bool) -> Result<(), String> {
+async fn add(
+    api: &Api,
+    query: &str,
+    hf: bool,
+    pin: bool,
+    follow: bool,
+    files: &[String],
+) -> Result<(), String> {
     let found = api.get(&format!("/find?q={}", encode(query))).await?;
     let lookup = &found["lookup"];
     let items = found["items"].as_array().cloned().unwrap_or_default();
@@ -333,7 +393,11 @@ async fn add(api: &Api, query: &str, hf: bool, pin: bool, follow: bool) -> Resul
             .call(
                 Method::POST,
                 "/acquire",
-                Some(json!({"provider": r["provider"], "external_id": r["external_id"]})),
+                Some(json!({
+                    "provider": r["provider"],
+                    "external_id": r["external_id"],
+                    "files": files,
+                })),
             )
             .await?;
         println!(
@@ -343,6 +407,11 @@ async fn add(api: &Api, query: &str, hf: bool, pin: bool, follow: bool) -> Resul
             text(&job["id"])
         );
         snapshot = r["snapshot_id"].as_i64();
+    } else if lookup["kind"] == "repository" && !files.is_empty() {
+        return Err(
+            "choosing files works for listings a provider serves; Hugging Face adds fetch every file"
+                .into(),
+        );
     } else if lookup["kind"] == "repository" {
         let job = api
             .call(
@@ -363,6 +432,19 @@ async fn add(api: &Api, query: &str, hf: bool, pin: bool, follow: bool) -> Resul
     } else if items.iter().any(|r| r["held"] == true) {
         println!("Already held.");
         snapshot = items.iter().find_map(|r| r["snapshot_id"].as_i64());
+    } else if lookup["kind"] == "torrent" {
+        // A magnet or info hash no catalog lists: look its files up first.
+        let job = api
+            .call(
+                Method::POST,
+                "/imports",
+                Some(json!({"magnet": query, "files": files})),
+            )
+            .await?;
+        println!(
+            "No catalog lists it. Fetching its file list, then downloading it, as job {}.",
+            text(&job["id"])
+        );
     } else {
         return Err(found["note"]
             .as_str()
@@ -390,7 +472,12 @@ async fn add(api: &Api, query: &str, hf: bool, pin: bool, follow: bool) -> Resul
         api.call(
             Method::PUT,
             "/follows",
-            Some(json!({"repo_type": repo_type, "repo_id": repo_id, "auto_fetch": true})),
+            Some(json!({
+                "repo_type": repo_type,
+                "repo_id": repo_id,
+                "auto_fetch": true,
+                "file_filter": files,
+            })),
         )
         .await?;
         println!("Following {}.", text(&repo_id));
@@ -485,7 +572,84 @@ async fn run(cli: Cli) -> Result<(), String> {
             hf,
             pin,
             follow,
-        } => add(&api, &query, hf, pin, follow).await,
+            files,
+        } => add(&api, &query, hf, pin, follow, &files).await,
+        Command::Import {
+            torrent,
+            volume,
+            path,
+            dataset,
+            files,
+        } => {
+            use base64::Engine as _;
+            let repo_type = if dataset { "dataset" } else { "model" };
+            let body = match (torrent, volume, path) {
+                (Some(file), None, None) => {
+                    let bytes = std::fs::read(&file)
+                        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+                    json!({
+                        "torrent": base64::engine::general_purpose::STANDARD.encode(bytes),
+                        "repo_type": repo_type,
+                        "files": files,
+                    })
+                }
+                (None, Some(volume), Some(path)) => {
+                    json!({"volume": volume, "path": path, "repo_type": repo_type})
+                }
+                _ => return Err("give --torrent FILE, or --volume NAME PATH".into()),
+            };
+            let job = api.call(Method::POST, "/imports", Some(body)).await?;
+            println!(
+                "Queued as job {} ({}).",
+                text(&job["id"]),
+                text(&job["kind"])
+            );
+            Ok(())
+        }
+        Command::Migrate { torrent, to } => {
+            let job = api
+                .call(
+                    Method::POST,
+                    "/migrations",
+                    Some(json!({"torrent_id": torrent, "to": to})),
+                )
+                .await?;
+            println!(
+                "Queued the move of torrent {torrent} as job {}.",
+                text(&job["id"])
+            );
+            Ok(())
+        }
+        Command::Verify { torrent, all } => {
+            let body = match (torrent, all) {
+                (Some(t), _) => json!({"torrent_id": t}),
+                (None, true) => json!({"all": true}),
+                (None, false) => return Err("name a torrent, or give --all".into()),
+            };
+            let reply = api.call(Method::POST, "/verify", Some(body)).await?;
+            match reply["queued"].as_i64() {
+                Some(n) => {
+                    println!("Queued a check of {n} torrents. Follow them with: nunatak jobs")
+                }
+                None => println!("Queued the check as job {}.", text(&reply["id"])),
+            }
+            Ok(())
+        }
+        Command::Engine(EngineCommand::Rebuild { recheck }) => {
+            let r = api
+                .call(
+                    Method::POST,
+                    "/engine/rebuild",
+                    Some(json!({"recheck": recheck})),
+                )
+                .await?;
+            println!(
+                "Added back {} torrents; {} rechecking from disk.",
+                text(&r["torrents"]),
+                text(&r["rechecked"])
+            );
+            Ok(())
+        }
         Command::Torrents => {
             let list = api.get("/torrents").await?;
             for t in list.as_array().into_iter().flatten() {

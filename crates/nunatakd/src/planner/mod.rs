@@ -206,6 +206,9 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error
                            AND pl.engine_state IS NOT 'seeding'),
                 ",
         crate::intents_sql!(),
+        ",
+         (SELECT u.served_count FROM snapshot_usage u WHERE u.snapshot_id = s.id),
+         (SELECT u.views FROM snapshot_usage u WHERE u.snapshot_id = s.id)",
         "
          FROM listing l
          JOIN provider p ON p.id = l.provider_id
@@ -243,7 +246,10 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error
                     seeders: row.get(7),
                     slice_min_seeders: row.get(8),
                     intent,
-                    usage: 0.0,
+                    usage: crate::stats::usage_score(
+                        row.get::<Option<i64>, _>(12).unwrap_or(0),
+                        row.get::<Option<i64>, _>(13).unwrap_or(0),
+                    ),
                     bytes_to_fetch: if held { 0 } else { size.unwrap_or(0) },
                 },
             }
@@ -257,9 +263,10 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error
 async fn followed_fetches(
     pool: &SqlitePool,
     settings: &Settings,
-) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+) -> Result<Vec<(String, String, String, Vec<String>)>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT p.name, l.external_id, s.repo_id, coalesce(l.subset, ''), l.security_status
+        "SELECT p.name, l.external_id, s.repo_id, coalesce(l.subset, ''), l.security_status,
+                fw.file_filter
          FROM follow fw
          JOIN snapshot s ON s.id = (
              SELECT s2.id FROM snapshot s2
@@ -287,7 +294,7 @@ async fn followed_fetches(
     )
     .fetch_all(pool)
     .await?;
-    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut out: Vec<(String, String, String, Vec<String>)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for r in rows {
         let repo_id: String = r.get(2);
@@ -297,7 +304,10 @@ async fn followed_fetches(
             continue;
         }
         if seen.insert((repo_id.clone(), subset)) {
-            out.push((r.get(0), r.get(1), repo_id));
+            let filter = crate::jobs::selection::Selection::from_json(
+                r.get::<Option<String>, _>(5).as_deref(),
+            );
+            out.push((r.get(0), r.get(1), repo_id, filter.patterns().to_vec()));
         }
     }
     Ok(out)
@@ -518,7 +528,7 @@ pub async fn run_once(state: &AppState) -> Result<Report, PlanError> {
     // New revisions of repositories followed with auto_fetch come first.
     // The admin asked for them, so they are fetched in dry-run mode too.
     let mut actions = Vec::new();
-    for (provider, external_id, repo_id) in followed_fetches(&state.pool, settings).await? {
+    for (provider, external_id, repo_id, files) in followed_fetches(&state.pool, settings).await? {
         if slots == 0 {
             break;
         }
@@ -539,6 +549,7 @@ pub async fn run_once(state: &AppState) -> Result<Report, PlanError> {
         let req = AcquireRequest {
             provider: provider.clone(),
             external_id: external_id.clone(),
+            files,
         };
         match acquire::create(state, &req, Origin::Planner).await {
             Ok(job) => {
@@ -624,6 +635,7 @@ pub async fn run_once(state: &AppState) -> Result<Report, PlanError> {
             let req = AcquireRequest {
                 provider: s.provider.clone(),
                 external_id: s.external_id.clone(),
+                files: Vec::new(),
             };
             match acquire::create(state, &req, Origin::Planner).await {
                 Ok(job) => {

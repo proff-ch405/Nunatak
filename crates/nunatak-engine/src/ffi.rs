@@ -37,6 +37,7 @@ pub mod bridge {
         pub file_priorities: Vec<u8>,
         pub seed_mode: bool,
         pub paused: bool,
+        pub stop_at_metadata: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub mod bridge {
         ResumeSkipped,
         ResumeFailed,
         Notice,
+        FileRenamed,
+        FileRenameFailed,
     }
 
     /// One libtorrent alert, reduced to what the engine reports. Which
@@ -83,6 +86,8 @@ pub mod bridge {
         pub total_wanted_done: i64,
         pub download_rate: i64,
         pub upload_rate: i64,
+        pub all_time_upload: i64,
+        pub all_time_download: i64,
         pub peers: i32,
         pub seeds: i32,
         pub swarm_seeds: i32,
@@ -97,6 +102,8 @@ pub mod bridge {
         pub path: String,
         pub size: i64,
         pub pad: bool,
+        /// Bytes of the file downloaded and verified so far.
+        pub done: i64,
     }
 
     unsafe extern "C++" {
@@ -119,6 +126,13 @@ pub mod bridge {
             priorities: &[u8],
         ) -> Result<()>;
         fn set_save_path(self: Pin<&mut Engine>, torrent: &str, save_path: &str) -> Result<()>;
+        /// Moves one file to `path` (relative to the save path, or
+        /// absolute). libtorrent renames it, copying when a rename fails;
+        /// `FileRenamed` or `FileRenameFailed` reports the outcome.
+        fn rename_file(self: Pin<&mut Engine>, torrent: &str, index: u32, path: &str)
+        -> Result<()>;
+        /// Adds a tracker to a torrent; one it has already is left alone.
+        fn add_tracker(self: Pin<&mut Engine>, torrent: &str, url: &str) -> Result<()>;
         fn connect_peer(self: Pin<&mut Engine>, torrent: &str, ip: &str, port: u16) -> Result<()>;
         fn files(self: &Engine, torrent: &str) -> Result<Vec<File>>;
         fn statuses(self: &Engine) -> Vec<Status>;

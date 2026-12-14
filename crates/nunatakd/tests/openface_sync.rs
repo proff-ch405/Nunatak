@@ -95,6 +95,33 @@ async fn full_sync_then_not_modified() {
     assert!(datasets["items"][0]["subset"].is_string());
     let page = get_json(app.clone(), "/api/v1/catalog?limit=2&offset=4").await;
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    let sorted = get_json(app.clone(), "/api/v1/catalog?sort=size").await;
+    let sizes: Vec<i64> = sorted["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["size_bytes"].as_i64().unwrap_or(0))
+        .collect();
+    assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{sizes:?}");
+    let big = sizes[0];
+    let at_least = get_json(app.clone(), &format!("/api/v1/catalog?min_size={big}")).await;
+    assert!(at_least["total"].as_i64().unwrap() >= 1);
+    let at_most = get_json(
+        app.clone(),
+        &format!("/api/v1/catalog?max_size={}", big - 1),
+    )
+    .await;
+    assert_eq!(
+        at_least["total"].as_i64().unwrap() + at_most["total"].as_i64().unwrap(),
+        5 - sizes.iter().filter(|s| **s == 0).count() as i64
+    );
+    let none = get_json(app.clone(), "/api/v1/catalog?format=nosuchformat").await;
+    assert_eq!(none["total"], 0);
+    let parquet = get_json(app.clone(), "/api/v1/catalog?format=.PARQUET").await;
+    let tensors = get_json(app.clone(), "/api/v1/catalog?format=safetensors").await;
+    assert!(parquet["total"].as_i64().unwrap() >= 1);
+    assert!(tensors["total"].as_i64().unwrap() >= 1);
+    assert!(parquet["total"].as_i64().unwrap() + tensors["total"].as_i64().unwrap() <= 5);
     let arc = get_json(app, "/api/v1/catalog?q=ai2_arc").await;
     assert_eq!(arc["items"][0]["health"], "immortal");
     assert_eq!(arc["items"][0]["file_count"], 8);
@@ -136,4 +163,76 @@ async fn garbage_catalog_changes_nothing() {
         .await
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn seeding_reports_name_what_is_held_under_a_lasting_peer_id() {
+    use nunatakd::storage::{Role, VolumeSpec};
+    let (server, pool, id, client) = setup().await;
+    let (items, _) = openface::parse_catalog(FIXTURE);
+    store::apply_full_sync(&pool, id, &items, None)
+        .await
+        .unwrap();
+
+    let peer = openface::peer_id(&pool).await.unwrap();
+    assert!(peer.starts_with("nunatak-"));
+    assert_eq!(openface::peer_id(&pool).await.unwrap(), peer, "kept");
+    assert!(
+        openface::heartbeat_body(&pool, &peer, "eu")
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing held, nothing sent"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let specs = vec![VolumeSpec {
+        name: "main".into(),
+        path: dir.path().to_path_buf(),
+        roles: vec![Role::Download, Role::Archive],
+        budget: 1 << 40,
+    }];
+    nunatakd::storage::ledger::sync_volumes(&pool, &specs)
+        .await
+        .unwrap();
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT infohash_v2 FROM torrent WHERE infohash_v2 IS NOT NULL ORDER BY infohash_v2 LIMIT 2",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for (hash, state) in hashes.iter().zip(["seeding", "downloading"]) {
+        sqlx::query(
+            "INSERT INTO placement (torrent_id, volume_id, save_path, engine_state)
+             SELECT t.id, (SELECT id FROM volume), '/x', ?2 FROM torrent t WHERE t.infohash_v2 = ?1",
+        )
+        .bind(hash)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let body = openface::heartbeat_body(&pool, &peer, "eu")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body["peer_id"], peer.as_str());
+    assert_eq!(body["region"], "eu");
+    assert_eq!(body["infohashes"], serde_json::json!([hashes[0]]));
+    assert_eq!(body["syncing_infohashes"], serde_json::json!([hashes[1]]));
+
+    Mock::given(method("POST"))
+        .and(path("/api/v1/swarm/heartbeat"))
+        .and(header("content-type", "application/json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"status": "recorded", "matched_entries": 2})),
+        )
+        .mount(&server)
+        .await;
+    assert_eq!(client.heartbeat(&body).await.unwrap(), 2);
+    assert!(
+        !openface::Settings::default().heartbeat,
+        "off unless turned on"
+    );
 }
