@@ -540,6 +540,27 @@ async fn finish(
         })
         .await
         .map_err(engine_error)?;
+    // Each file was moved by absolute path. Now that the save path is the
+    // archive folder, name them relative to it again (the same place on
+    // disk), so later moves of the whole torrent carry them along.
+    let rows = sqlx::query(
+        "SELECT file_index, disk_path FROM torrent_file
+         WHERE torrent_id = ?1 AND wanted = 1 AND disk_path IS NOT NULL",
+    )
+    .bind(target.torrent_id)
+    .fetch_all(&state.pool)
+    .await?;
+    for r in rows {
+        state
+            .torrents
+            .request(Command::RenameFile {
+                torrent: name.to_owned(),
+                index: u32::try_from(r.get::<i64, _>(0)).unwrap_or(0),
+                path: r.get(1),
+            })
+            .await
+            .map_err(engine_error)?;
+    }
     let total: i64 = sqlx::query_scalar(
         "SELECT coalesce(sum(size), 0) FROM torrent_file WHERE torrent_id = ?1 AND wanted = 1",
     )

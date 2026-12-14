@@ -516,8 +516,8 @@ async fn follow(State(state): State<AppState>, Json(f): Json<Follow>) -> Respons
         Ok(s) => s,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
-    let filter_json = (!filter.is_all())
-        .then(|| serde_json::to_string(&filter).unwrap_or_else(|_| "[]".into()));
+    let filter_json =
+        (!filter.is_all()).then(|| serde_json::to_string(&filter).unwrap_or_else(|_| "[]".into()));
     let result = sqlx::query(
         "INSERT INTO follow (repo_type, repo_id, auto_fetch, file_filter) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (repo_type, repo_id) DO UPDATE SET

@@ -254,15 +254,23 @@ impl TorrentEngine for FakeEngine {
                         .ok_or_else(|| EngineError::Refused("no such torrent".into()))?;
                     let i = index as usize;
                     let from = t.location(i, &self.files[i].0);
-                    let to = PathBuf::from(&path);
-                    if from.exists() {
+                    let to = if std::path::Path::new(&path).is_absolute() {
+                        PathBuf::from(&path)
+                    } else {
+                        t.save_path.join(&path)
+                    };
+                    if from.exists() && from != to {
                         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
                         if std::fs::rename(&from, &to).is_err() {
                             std::fs::copy(&from, &to).unwrap();
                             std::fs::remove_file(&from).unwrap();
                         }
                     }
-                    t.renamed.insert(i, to);
+                    if to == t.save_path.join(&self.files[i].0) {
+                        t.renamed.remove(&i);
+                    } else {
+                        t.renamed.insert(i, to);
+                    }
                     self.renames.lock().unwrap().push(path);
                     self.materialize(t);
                     Response::Done
@@ -1867,7 +1875,11 @@ async fn a_torrent_larger_than_the_download_volume_rolls_onto_the_archive() {
             .any(|set| set.iter().filter(|&&p| p > 0).count() == 2),
         "{sets:?}"
     );
-    assert_eq!(s.engine.renames.lock().unwrap().len(), 4);
+    // Four moves by absolute path, then each named relative to the archive
+    // folder again.
+    let renames = s.engine.renames.lock().unwrap().clone();
+    assert_eq!(renames.iter().filter(|p| p.starts_with('/')).count(), 4);
+    assert_eq!(renames.len(), 8);
     // Already on the archive: nothing to move afterwards.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
@@ -1976,4 +1988,109 @@ async fn a_selection_that_matches_nothing_is_refused() {
         .await
         .unwrap_err();
     assert!(matches!(err, acquire::AcquireError::BadSelection(_)));
+}
+
+#[tokio::test]
+async fn a_check_on_request_finds_a_damaged_file_and_the_next_passes() {
+    use nunatakd::jobs::verify;
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let torrent = acquire::held(&s.state).await.unwrap()[0].torrent_id;
+
+    // Damage one file: the check fails and asks the engine to recheck,
+    // which (in the fake) writes the good bytes back.
+    let weights = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model/weights.bin");
+    std::fs::write(&weights, vec![0u8; 5000]).unwrap();
+    let id = verify::queue(&s.state, torrent).await.unwrap();
+    let job = settle(&s.state, id).await;
+    assert_eq!(job.state, "failed", "{job:?}");
+    assert!(job.error.unwrap().contains("1 of 2 files did not match"));
+    assert_eq!(s.engine.rechecks.lock().unwrap().len(), 1);
+
+    let again = verify::queue_all(&s.state).await.unwrap();
+    assert_eq!(again, 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let list = jobs::list(&s.state.pool, &Default::default()).await.unwrap();
+    let latest = list.iter().find(|j| j.kind == "verify").unwrap();
+    let latest = settle(&s.state, latest.id).await;
+    assert_eq!(latest.state, "succeeded", "{latest:?}");
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM replica WHERE state = 'verified'"
+        )
+        .await,
+        2
+    );
+    assert!(matches!(
+        verify::queue(&s.state, 999).await,
+        Err(verify::QueueError::NotHeld(999))
+    ));
+}
+
+#[tokio::test]
+async fn a_move_on_request_checks_the_target_volume() {
+    use nunatakd::jobs::migrate::{self, RequestError};
+    let s = setup_with(1_000_000, Some(1_000_000), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    // Wait for the automatic move to the archive.
+    for _ in 0..200 {
+        if acquire::held(&s.state).await.unwrap()[0].volume == "bulk" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let torrent = acquire::held(&s.state).await.unwrap()[0].torrent_id;
+    assert!(matches!(
+        migrate::request(&s.state, torrent, Some("main")).await,
+        Err(RequestError::BadVolume(m)) if m.contains("does not take archived data")
+    ));
+    assert!(matches!(
+        migrate::request(&s.state, torrent, Some("bulk")).await,
+        Err(RequestError::BadVolume(m)) if m.contains("already on bulk")
+    ));
+    assert!(matches!(
+        migrate::request(&s.state, torrent, None).await,
+        Err(RequestError::BadVolume(_))
+    ));
+    assert!(matches!(
+        migrate::request(&s.state, torrent, Some("nope")).await,
+        Err(RequestError::BadVolume(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_engine_rebuild_adds_every_seeding_torrent_back() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let adds_before = s.engine.adds.lock().unwrap().len();
+    let r = acquire::rebuild(&s.state, true).await.unwrap();
+    assert_eq!(r.torrents, 1);
+    assert_eq!(r.rechecked, 1);
+    let adds = s.engine.adds.lock().unwrap().clone();
+    assert_eq!(adds.len(), adds_before + 1);
+    assert_eq!(adds.last().unwrap(), &(V2.to_owned(), true));
+    assert_eq!(s.engine.rechecks.lock().unwrap().len(), 1);
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM audit_log WHERE action = 'engine.rebuild'"
+        )
+        .await,
+        1
+    );
 }

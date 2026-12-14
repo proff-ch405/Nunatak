@@ -15,6 +15,7 @@ pub mod migrate;
 pub mod rolling;
 pub mod seeding;
 pub mod selection;
+pub mod verify;
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -283,6 +284,7 @@ async fn drive_once(state: &AppState, id: i64) -> bool {
             acquire::KIND => acquire::step(state, id).await,
             migrate::KIND => migrate::step(state, id).await,
             hfadd::KIND => hfadd::step(state, id).await,
+            verify::KIND => verify::step(state, id).await,
             other => Err(StepError::Fail(format!("unknown job kind {other:?}"))),
         };
         match result {

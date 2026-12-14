@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bytes, percent, words } from "./format";
-import { folders } from "./views/Torrents";
+import { buildTree, folders } from "./views/Torrents";
 import { doneBytes, summary } from "./views/Jobs";
 import { detailText } from "./views/Audit";
 import { intentWords } from "./acquire";
@@ -62,5 +62,22 @@ describe("audit and intents", () => {
   });
   it("names intents in words", () => {
     expect(intentWords(["pin", "follow"])).toBe("pinned, followed");
+  });
+});
+
+describe("buildTree", () => {
+  it("groups files into folders with sizes and counts", () => {
+    const tree = buildTree([
+      { path: "config.json", size: 10, sha256: null },
+      { path: "onnx/model.onnx", size: 100, sha256: null },
+      { path: "onnx/fp16/model.onnx", size: 50, sha256: null },
+    ]);
+    expect(tree.size).toBe(160);
+    expect(tree.files).toBe(3);
+    expect(tree.leaves.map((f) => f.path)).toEqual(["config.json"]);
+    const onnx = tree.dirs.get("onnx")!;
+    expect(onnx.size).toBe(150);
+    expect(onnx.files).toBe(2);
+    expect(onnx.dirs.get("fp16")!.leaves.length).toBe(1);
   });
 });

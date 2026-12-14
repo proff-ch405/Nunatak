@@ -1260,6 +1260,78 @@ async fn apply_wanted(state: &AppState, torrent_id: i64, name: &str) -> Result<(
     Ok(())
 }
 
+/// What an engine rebuild did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Rebuilt {
+    /// Torrents removed from the engine and added back.
+    pub torrents: usize,
+    /// Of those, how many the engine was asked to check from disk.
+    pub rechecked: usize,
+}
+
+/// Rebuilds the engine's view from the database: every seeding torrent is
+/// removed from the engine (its files stay, and so does its resume data
+/// only until the engine reports it removed) and added back. With
+/// `recheck`, the engine then reads every piece from disk, for example
+/// after files were changed outside Nunatak. Downloads in progress are left
+/// to their jobs.
+pub async fn rebuild(state: &AppState, recheck: bool) -> Result<Rebuilt, String> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT engine_name FROM placement WHERE engine_state = 'seeding'
+         AND engine_name IS NOT NULL",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for name in &names {
+        match state.torrents.remove(name, false).await {
+            Ok(()) | Err(EngineError::Refused(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    // Removal finishes in the background; wait until the engine has let
+    // go of them, so adding them back starts fresh.
+    for _ in 0..300 {
+        let running = state.torrents.status().await.map_err(|e| e.to_string())?;
+        if !running.iter().any(|t| names.contains(&t.torrent)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    reconcile(state).await?;
+    let mut rechecked = 0;
+    if recheck {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT engine_name FROM placement WHERE engine_state = 'seeding'
+             AND engine_name IS NOT NULL",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        for name in names {
+            state
+                .torrents
+                .request(nunatak_engine_proto::Command::Recheck { torrent: name })
+                .await
+                .map_err(|e| e.to_string())?;
+            rechecked += 1;
+        }
+    }
+    let rebuilt = Rebuilt {
+        torrents: names.len(),
+        rechecked,
+    };
+    audit(
+        &state.pool,
+        "engine.rebuild",
+        "engine",
+        serde_json::json!({ "torrents": rebuilt.torrents, "rechecked": rebuilt.rechecked }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rebuilt)
+}
+
 /// Reconciles every time the engine reports that it is running.
 pub fn spawn_reconciler(state: &AppState) {
     let state = state.clone();

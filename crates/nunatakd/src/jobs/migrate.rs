@@ -88,11 +88,86 @@ pub async fn queue(state: &AppState, torrent_id: i64) -> Result<Option<i64>, sql
     if !wanted(state, torrent_id).await? {
         return Ok(None);
     }
+    insert(state, torrent_id, None).await
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RequestError {
+    #[error("torrent {0} is not held, or still downloading")]
+    NotHeld(i64),
+    #[error("{0}")]
+    BadVolume(String),
+    #[error("that torrent already has a job in progress")]
+    Busy,
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+/// Queues a move the admin asked for: to the named volume, which must take
+/// archived data, or to the archive volume with the most room.
+pub async fn request(
+    state: &AppState,
+    torrent_id: i64,
+    to: Option<&str>,
+) -> Result<i64, RequestError> {
+    let from: Option<String> = sqlx::query_scalar(
+        "SELECT v.name FROM placement p JOIN volume v ON v.id = p.volume_id
+         WHERE p.torrent_id = ?1 AND p.engine_state = 'seeding'",
+    )
+    .bind(torrent_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let from = from.ok_or(RequestError::NotHeld(torrent_id))?;
+    match to {
+        Some(name) => {
+            let spec = state
+                .volumes
+                .iter()
+                .find(|v| v.name == name)
+                .ok_or_else(|| RequestError::BadVolume(format!("no volume named {name:?}")))?;
+            if !spec.has(Role::Archive) {
+                return Err(RequestError::BadVolume(format!(
+                    "volume {name} does not take archived data"
+                )));
+            }
+            if name == from {
+                return Err(RequestError::BadVolume(format!(
+                    "the torrent is already on {name}"
+                )));
+            }
+        }
+        None => {
+            if !state
+                .volumes
+                .iter()
+                .any(|v| v.name != from && v.has(Role::Archive))
+            {
+                return Err(RequestError::BadVolume(
+                    "there is no other archive volume to move it to".into(),
+                ));
+            }
+        }
+    }
+    insert(state, torrent_id, to)
+        .await?
+        .ok_or(RequestError::Busy)
+}
+
+async fn insert(
+    state: &AppState,
+    torrent_id: i64,
+    to: Option<&str>,
+) -> Result<Option<i64>, sqlx::Error> {
+    let target = match to {
+        Some(name) => serde_json::json!({ "to": name }),
+        None => serde_json::json!({}),
+    };
     let inserted = sqlx::query(
-        "INSERT INTO job (kind, torrent_id, target_json) VALUES (?1, ?2, '{}') RETURNING id",
+        "INSERT INTO job (kind, torrent_id, target_json) VALUES (?1, ?2, ?3) RETURNING id",
     )
     .bind(KIND)
     .bind(torrent_id)
+    .bind(target.to_string())
     .fetch_one(&state.pool)
     .await;
     let id: i64 = match inserted {
@@ -208,6 +283,24 @@ async fn unwanted_files(
         .collect())
 }
 
+/// Each file's path inside the torrent's folder, by index.
+async fn disk_paths(
+    pool: &SqlitePool,
+    torrent_id: i64,
+) -> Result<std::collections::HashMap<u32, String>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT file_index, disk_path FROM torrent_file
+         WHERE torrent_id = ?1 AND disk_path IS NOT NULL",
+    )
+    .bind(torrent_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| Some((u32::try_from(r.get::<i64, _>(0)).ok()?, r.get(1))))
+        .collect())
+}
+
 async fn reserve(
     state: &AppState,
     id: i64,
@@ -221,6 +314,11 @@ async fn reserve(
         .fetch_one(&state.pool)
         .await?;
 
+    let wanted_to: Option<String> =
+        sqlx::query_scalar("SELECT json_extract(target_json, '$.to') FROM job WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await?;
     let existing: Option<String> = sqlx::query_scalar(
         "SELECT v.name FROM reservation r JOIN volume v ON v.id = r.volume_id
          WHERE r.job_id = ?1 LIMIT 1",
@@ -241,6 +339,7 @@ async fn reserve(
             let mut candidates: Vec<_> = summaries
                 .into_iter()
                 .filter(|s| s.roles.contains(&Role::Archive) && s.name != from)
+                .filter(|s| wanted_to.as_deref().is_none_or(|w| w == s.name))
                 .filter(|s| probe.volume(&s.name).is_some_and(|p| p.ok))
                 .collect();
             if candidates.is_empty() {
@@ -351,6 +450,7 @@ async fn copy(
         .await
         .map_err(engine_error)?;
     let unwanted = unwanted_files(&state.pool, target.torrent_id).await?;
+    let disk_paths = disk_paths(&state.pool, target.torrent_id).await?;
     let files: Vec<_> = files
         .into_iter()
         .filter(|f| !f.pad && !unwanted.contains(&f.index))
@@ -358,8 +458,18 @@ async fn copy(
     progress.files_total = files.len() as u64;
 
     for file in files.iter().skip(progress.files_done as usize) {
-        let src = source.join(&file.path);
-        let dst = partial.join(&file.path);
+        // The path inside the torrent's folder. The engine reports an
+        // absolute path for a file moved on its own (rolling migration).
+        let rel = disk_paths
+            .get(&file.index)
+            .cloned()
+            .unwrap_or_else(|| file.path.clone());
+        let src = if Path::new(&file.path).is_absolute() {
+            PathBuf::from(&file.path)
+        } else {
+            source.join(&rel)
+        };
+        let dst = partial.join(&rel);
         let expected: Option<String> = sqlx::query_scalar(
             "SELECT b.sha256 FROM torrent_file f JOIN blob b ON b.id = f.blob_id
              WHERE f.torrent_id = ?1 AND f.file_index = ?2",
@@ -485,6 +595,7 @@ async fn switch(
         .files(&target.engine_name)
         .await
         .map_err(engine_error)?;
+    let disk_paths = disk_paths(&state.pool, target.torrent_id).await?;
     let mut tx = state.pool.begin().await?;
     sqlx::query("UPDATE placement SET volume_id = ?2, save_path = ?3 WHERE torrent_id = ?1")
         .bind(target.torrent_id)
@@ -510,7 +621,7 @@ async fn switch(
         .await?
         .flatten();
         let Some(blob) = blob else { continue };
-        let path = final_dir.join(&file.path);
+        let path = final_dir.join(disk_paths.get(&file.index).unwrap_or(&file.path));
         let (dev, ino) = inode(&path);
         sqlx::query(
             "INSERT INTO replica (blob_id, volume_id, rel_path, state, dev, ino, verified_at)
