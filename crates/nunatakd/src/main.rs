@@ -48,9 +48,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     file.planner.validate()?;
+    file.backpressure.validate()?;
     let mut state = AppState::new(pool, volumes)
         .with_auth(nunatakd::auth::Auth::new(config.cookie_secure))
-        .with_planner(file.planner.clone());
+        .with_planner(file.planner.clone())
+        .with_download_rate(file.downloads.max_rate);
     if file.huggingface.fallback {
         // Only needed for gated repositories whose terms the user accepted
         // on Hugging Face. Never logged.
@@ -70,7 +72,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             nunatakd::engine::start(file.engine.clone(), config.data_dir.join("engine"));
         state = state
             .with_engine(supervisor.status())
-            .with_torrent_engine(std::sync::Arc::new(supervisor.handle()));
+            .with_torrent_engine(std::sync::Arc::new(supervisor.handle()))
+            .with_engine_control(supervisor.port_control());
         Some(supervisor)
     } else {
         tracing::info!("the torrent engine is turned off in the config file");
@@ -127,6 +130,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     nunatakd::jobs::acquire::spawn_reconciler(&state);
     nunatakd::jobs::seeding::spawn(&state, file.engine.max_active_seeds);
+    nunatakd::storage::pressure::spawn(&state, file.backpressure);
     tokio::spawn(nunatakd::scrub::run(state.clone(), file.verify.clone()));
     nunatakd::planner::load_saved(&state)
         .await

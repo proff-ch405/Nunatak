@@ -414,6 +414,21 @@ pub(crate) async fn pick_and_reserve(
     if candidates.is_empty() {
         return Err(StepError::Fail("no usable download volume".into()));
     }
+    // Volumes filling faster than the archive drains them take nothing new.
+    let pressured = state.pressure.borrow().volumes.clone();
+    let open: Vec<_> = candidates
+        .iter()
+        .filter(|c| !pressured.contains(&c.name))
+        .cloned()
+        .collect();
+    if open.is_empty() && candidates.iter().any(|c| c.budget_bytes >= size) {
+        return Err(StepError::Retry(
+            "waiting for migrations to free space on the download volume".into(),
+        ));
+    }
+    if !open.is_empty() {
+        candidates = open;
+    }
     // A torrent larger than every download volume's whole budget can never
     // be staged. Until rolling migration is built, it downloads straight
     // onto an archive volume instead.

@@ -755,7 +755,7 @@ async fn find(State(state): State<AppState>, Query(f): Query<FindQuery>) -> Resp
     let note = items.is_empty().then(|| {
         match &lookup {
             Lookup::Repository { .. } => {
-                "No provider lists this repository. Nunatak can only download what OpenFace or Pirate Face list for now."
+                "No provider lists this repository. Nunatak can download it from Hugging Face and seed it as a torrent of its own."
             }
             Lookup::Torrent { .. } => "No catalog listing has this torrent.",
             Lookup::Hash { .. } => "No catalog listing has a torrent or a file with this hash.",

@@ -1186,6 +1186,23 @@ async fn download_tokens_serve_files_with_ranges_until_revoked() {
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(bytes(r).await.len(), 10);
 
+    // The whole selection as one ZIP, of the length it announces.
+    assert_eq!(created["zip"], format!("/dl/{token}/archive.zip"));
+    let r = public(&format!("/dl/{token}/archive.zip"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "application/zip");
+    let length: usize = r.headers()["content-length"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let zip = bytes(r).await;
+    assert_eq!(zip.len(), length);
+    assert_eq!(&zip[..4], b"PK\x03\x04");
+    assert_eq!(&zip[zip.len() - 22..zip.len() - 18], b"PK\x05\x06");
+
     let r = public(&format!("/dl/{token}/files/../../etc/passwd"), None)
         .await
         .unwrap();
@@ -1626,4 +1643,44 @@ async fn a_hugging_face_repository_is_downloaded_made_into_a_torrent_and_seeded(
         nunatakd::jobs::hfadd::create(&state, &req).await,
         Err(nunatakd::jobs::hfadd::HfAddError::Held)
     ));
+}
+
+// Backpressure
+
+#[tokio::test]
+async fn a_full_download_volume_holds_new_downloads_until_the_archive_catches_up() {
+    use nunatakd::storage::{ledger, pressure};
+    let s = setup_with(100_000, Some(1_000_000), content(), &listed_ok()).await;
+    let settings = pressure::Settings::default();
+    // The download volume is 90% full of data waiting to move.
+    ledger::record_usage(&s.state.pool, "main", 90_000)
+        .await
+        .unwrap();
+    pressure::check_once(&s.state, &settings).await.unwrap();
+    assert_eq!(s.state.pressure.borrow().volumes, vec!["main"]);
+
+    let id = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap()
+        .id;
+    let mut note = String::new();
+    for _ in 0..200 {
+        let job = jobs::get(&s.state.pool, id).await.unwrap();
+        if let Some(e) = job.error {
+            note = e;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(note.contains("waiting for migrations"), "{note}");
+    assert!(s.engine.adds.lock().unwrap().is_empty());
+
+    // Migrations freed the space: below the low-water mark, work resumes.
+    ledger::record_usage(&s.state.pool, "main", 10_000)
+        .await
+        .unwrap();
+    pressure::check_once(&s.state, &settings).await.unwrap();
+    assert!(s.state.pressure.borrow().volumes.is_empty());
+    let job = settle(&s.state, id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
 }

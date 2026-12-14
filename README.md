@@ -11,7 +11,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 Early development. The daemon serves a health check, a web UI and a JSON API behind an admin login. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits.
 
-A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. A file already held elsewhere with the same hash is hardlinked rather than downloaded again. When a torrent makes no progress for 30 minutes, Nunatak fetches its files from Hugging Face over HTTPS at the pinned commit, checks them against the provider's SHA-256 and seeds them. Files can be fetched to your own computer with expiring download links (see below). It can follow a gluetun VPN's forwarded port and reads Pirate Face's full catalog from its index torrent. The web UI covers storage, the engine and VPN, the catalog with downloads, an Add box that finds a pasted repository, link or hash (and can download a repository straight from Hugging Face, seeding it as a torrent of its own), a page per item with its sources and file tree, pins and follows (a followed repository can download new revisions by itself), held torrents with download links, jobs, the planner's plan and settings, and the audit log. A model larger than the download volume downloads straight onto the archive volume instead of in batches.
+A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. A file already held elsewhere with the same hash is hardlinked rather than downloaded again. When a torrent makes no progress for 30 minutes, Nunatak fetches its files from Hugging Face over HTTPS at the pinned commit, checks them against the provider's SHA-256 and seeds them. Files can be fetched to your own computer with expiring download links (see below). It can follow a gluetun VPN's forwarded port and reads Pirate Face's full catalog from its index torrent. The web UI covers storage, the engine and VPN, the catalog with downloads, an Add box that finds a pasted repository, link or hash (and can download a repository straight from Hugging Face, seeding it as a torrent of its own), a page per item with its sources and file tree, pins and follows (a followed repository can download new revisions by itself), held torrents with download links, jobs, the planner's plan and settings, and the audit log. A model larger than the download volume downloads straight onto the archive volume instead of in batches. When the download volume fills faster than the archive takes data, new downloads wait and the engine is slowed to the archive's measured rate. Stored files are re-checked in the background, the web UI updates live, and a `nunatak` command line covers the common tasks.
 
 ## Planned
 
@@ -86,6 +86,21 @@ no admin password is set; open the web UI and enter this setup code with a new p
 ```
 
 Enter it with a password of at least 12 characters. A new code is made at each start until a password is set. Everything under `/api/v1` except `/api/v1/auth/*` then needs the login cookie, and requests that change something also need the `X-CSRF-Token` header returned by `/api/v1/auth/login`. Repeated wrong passwords make further attempts wait. To reset a forgotten password, stop Nunatak, delete the `admin` row from the database (`sqlite3 nunatak.db 'DELETE FROM admin'`) and start it again for a new setup code.
+
+## Command line
+
+`nunatak` drives a running server through the same API, from inside the container or another machine:
+
+```
+nunatak --url http://nas:8080 login     # asks for the admin password; kept for 30 days
+nunatak status                          # volumes, engine, VPN
+nunatak add allenai/OLMo-2-1124-13B --pin
+nunatak add https://huggingface.co/org/model --hf   # fetch from Hugging Face even if listed
+nunatak jobs --watch
+nunatak link 12 --path onnx --hours 48  # a download link for one folder of a held torrent
+```
+
+`nunatak --help` lists the rest. Inside the container: `docker exec -it nunatak nunatak login`.
 
 ## Configuration
 
@@ -228,6 +243,14 @@ With a token:
 
 - `/dl/<token>/manifest.txt` lists every file. `aria2c -i manifest.txt` fetches them all, keeps the folder layout, resumes, and checks each file's SHA-256. `wget -i` also works, without the layout or checks.
 - `/dl/<token>/files/<path>` is one file. Browsers and `curl -C -` can resume it.
+- `/dl/<token>/archive.zip` is every file as one ZIP, when they come to less than 4 GB. It cannot be resumed.
+
+All download links together can be held to a speed, so they do not crowd out seeding:
+
+```toml
+[downloads]
+max_rate = "30 MB"   # per second; 0 (the default) means no limit
+```
 
 The links in the manifest use the address you reached Nunatak on. Behind a reverse proxy, have it pass `X-Forwarded-Host` and `X-Forwarded-Proto`.
 

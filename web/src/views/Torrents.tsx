@@ -79,6 +79,15 @@ function LinkMaker({ torrentId }: { torrentId: number }) {
             Fetch everything with <code>aria2c -i &lt;link&gt;</code>, which keeps the folders, resumes and checks each
             file.
           </p>
+          {made.zip && (
+            <p className="small">
+              Or{" "}
+              <a href={made.zip} download>
+                download everything as one ZIP
+              </a>{" "}
+              ({bytes(made.bytes)}, not resumable).
+            </p>
+          )}
         </div>
       )}
       <details>
@@ -97,7 +106,7 @@ function LinkMaker({ torrentId }: { torrentId: number }) {
 }
 
 export function Torrents() {
-  const held = useLoad((s) => api<Held[]>("/torrents", { signal: s }), "", 10_000);
+  const held = useLoad((s) => api<Held[]>("/torrents", { signal: s }), "", 30_000, ["torrents"]);
   const [open, setOpen] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 

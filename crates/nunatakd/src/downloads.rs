@@ -9,6 +9,10 @@
 //!   `aria2c -i` or `wget -i`.
 //! - `GET /dl/{token}/files/{path}` serves one file. Range, ETag and
 //!   Last-Modified come from tower-http, so browsers and `curl -C -` resume.
+//! - `GET /dl/{token}/archive.zip` streams every file in scope as one
+//!   uncompressed ZIP, when they come to less than 4 GB.
+//!
+//! All of them share one bandwidth cap, `[downloads] max_rate`.
 //!
 //! Requested paths are only looked up in the database, never joined onto a
 //! directory, so a path cannot escape the torrent's folder.
@@ -26,6 +30,19 @@ use tower_http::services::ServeFile;
 
 use crate::AppState;
 use crate::auth::error;
+
+/// The `[downloads]` section of the config file.
+///
+/// ```toml
+/// [downloads]
+/// max_rate = 0          # per second for all client downloads together, such as "30 MB"; 0 for none
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    #[serde(deserialize_with = "crate::storage::size::deserialize")]
+    pub max_rate: u64,
+}
 
 /// Default and longest lifetime of a token.
 pub const DEFAULT_HOURS: u64 = 7 * 24;
@@ -74,6 +91,8 @@ pub struct Created {
     pub token: String,
     /// Relative to the server, e.g. `/dl/<token>/manifest.txt`.
     pub manifest: String,
+    /// The whole selection as one ZIP, when it is small enough.
+    pub zip: Option<String>,
     pub files: u64,
     pub bytes: u64,
     pub expires_at: String,
@@ -204,6 +223,8 @@ async fn create(State(state): State<AppState>, Json(req): Json<CreateRequest>) -
         Json(Created {
             id,
             manifest: format!("/dl/{token}/manifest.txt"),
+            zip: crate::zipstream::length(&entries(&served))
+                .map(|_| format!("/dl/{token}/archive.zip")),
             token,
             files: served.len() as u64,
             bytes: served.iter().map(|f| f.size).sum(),
@@ -314,6 +335,7 @@ pub fn admin_routes() -> Router<AppState> {
 pub fn public_routes() -> Router<AppState> {
     Router::new()
         .route("/{token}/manifest.txt", get(manifest))
+        .route("/{token}/archive.zip", get(archive))
         .route("/{token}/files/{*path}", get(file))
 }
 
@@ -451,7 +473,62 @@ async fn file(
     }
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
-    resp
+    let (parts, body) = resp.into_parts();
+    Response::from_parts(parts, state.download_throttle.body(body))
+}
+
+fn entries(files: &[ServedFile]) -> Vec<crate::zipstream::Entry> {
+    files
+        .iter()
+        .filter_map(|f| {
+            Some(crate::zipstream::Entry {
+                name: f.path.clone(),
+                disk: f.disk_path.clone()?,
+                size: f.size,
+            })
+        })
+        .collect()
+}
+
+/// Every file in scope as one ZIP.
+async fn archive(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    let Some(scope) = scope_for(&state, &token).await else {
+        return not_found();
+    };
+    let Ok(list) = files(&state, &scope).await else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read files");
+    };
+    let entries = entries(&list);
+    let Some(length) = crate::zipstream::length(&entries) else {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too large for one ZIP (4 GB at most); use manifest.txt with aria2c or wget",
+        );
+    };
+    let name = scope
+        .prefix
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .or_else(|| list.first().and_then(|f| f.path.split('/').next()))
+        .unwrap_or("download")
+        .replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.',
+            "_",
+        );
+    (
+        [
+            (header::CONTENT_TYPE, "application/zip".to_owned()),
+            (header::CONTENT_LENGTH, length.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}.zip\""),
+            ),
+            (header::CACHE_CONTROL, "private".to_owned()),
+        ],
+        crate::zipstream::stream(entries, state.download_throttle.clone()),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

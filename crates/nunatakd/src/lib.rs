@@ -6,13 +6,16 @@ pub mod config;
 pub mod db;
 pub mod downloads;
 pub mod engine;
+pub mod events;
 pub mod jobs;
 pub mod library;
 pub mod planner;
 pub mod providers;
 pub mod scrub;
 pub mod storage;
+pub mod throttle;
 pub mod vpn;
+pub mod zipstream;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -54,6 +57,12 @@ pub struct AppState {
     /// Fetches details of Pirate Face listings on demand.
     pub pirateface: Option<Arc<providers::pirateface::Client>>,
     pub vpn: watch::Receiver<vpn::Status>,
+    /// The bandwidth cap shared by client downloads.
+    pub download_throttle: Arc<throttle::Throttle>,
+    /// Download volumes held back while the archive catches up.
+    pub pressure: storage::pressure::Shared,
+    /// Live changes to the running engine (listen port, hold, rate).
+    pub engine_control: Option<engine::PortControl>,
 }
 
 impl AppState {
@@ -70,10 +79,24 @@ impl AppState {
             http_fallback: None,
             pirateface: None,
             vpn: watch::channel(vpn::Status::default()).1,
+            download_throttle: Arc::new(throttle::Throttle::default()),
+            pressure: storage::pressure::shared(),
+            engine_control: None,
         }
     }
 
     /// Reports VPN status from `status`.
+    /// Caps client downloads at `bytes_per_second` in total; 0 for none.
+    pub fn with_download_rate(mut self, bytes_per_second: u64) -> Self {
+        self.download_throttle = Arc::new(throttle::Throttle::new(bytes_per_second));
+        self
+    }
+
+    pub fn with_engine_control(mut self, control: engine::PortControl) -> Self {
+        self.engine_control = Some(control);
+        self
+    }
+
     pub fn with_vpn(mut self, status: watch::Receiver<vpn::Status>) -> Self {
         self.vpn = status;
         self
@@ -148,6 +171,7 @@ struct StorageResponse {
     probed_at: Option<u64>,
     volumes: Vec<StorageVolume>,
     pairs: Vec<PairProbe>,
+    pressure: storage::pressure::State,
 }
 
 async fn get_storage(State(state): State<AppState>) -> Response {
@@ -173,6 +197,7 @@ async fn get_storage(State(state): State<AppState>) -> Response {
         probed_at: probe.as_ref().map(|p| p.probed_at),
         volumes,
         pairs: probe.map(|p| p.pairs).unwrap_or_default(),
+        pressure: state.pressure.borrow().clone(),
     })
     .into_response()
 }
@@ -398,6 +423,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/catalog", get(get_catalog))
         .route("/engine", get(get_engine))
         .route("/vpn", get(get_vpn))
+        .route("/events", get(events::events))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
         .route("/torrents/{id}", axum::routing::delete(remove_torrent))

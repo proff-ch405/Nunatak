@@ -6,6 +6,7 @@
 //! See docs/architecture.md, section 5.
 
 pub mod ledger;
+pub mod pressure;
 pub mod probe;
 pub mod size;
 pub mod usage;

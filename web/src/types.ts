@@ -20,6 +20,8 @@ export interface Volume {
 export interface Storage {
   configured: boolean;
   volumes: Volume[];
+  /** Download volumes held back while the archive catches up. */
+  pressure?: { volumes: string[]; download_limit: number | null };
 }
 
 export interface EngineStatus {
@@ -168,6 +170,8 @@ export interface CreatedToken {
   id: number;
   token: string;
   manifest: string;
+  /** Set when the files fit in one ZIP. */
+  zip: string | null;
   files: number;
   bytes: number;
   expires_at: string;

@@ -1,5 +1,6 @@
 [package]
 name = "nunatakd"
+default-run = "nunatakd"
 description = "Nunatak daemon: HTTP API and web UI host"
 version.workspace = true
 edition.workspace = true
@@ -12,10 +13,15 @@ publish = false
 argon2 = "0.6.0"
 axum = "0.8"
 base64 = "0.23"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+crc32fast = "1.5.6"
+futures-util = "0.3.34"
 getrandom = "0.4.4"
 nunatak-engine-proto = { version = "0.1.0", path = "../nunatak-engine-proto" }
 quick-xml = "0.42.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip", "http2"] }
+rpassword = "7.5.5"
 rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

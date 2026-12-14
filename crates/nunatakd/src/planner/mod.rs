@@ -107,6 +107,19 @@ impl Default for Settings {
     }
 }
 
+/// True when every volume that takes downloads is held back by backpressure.
+fn all_download_volumes_pressured(state: &AppState) -> bool {
+    let pressured = state.pressure.borrow();
+    if pressured.volumes.is_empty() {
+        return false;
+    }
+    state
+        .volumes
+        .iter()
+        .filter(|v| v.roles.contains(&crate::storage::Role::Download))
+        .all(|v| pressured.volumes.contains(&v.name))
+}
+
 fn margin_or_never<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::INFINITY))
 }
@@ -497,6 +510,10 @@ pub async fn run_once(state: &AppState) -> Result<Report, PlanError> {
     let mut slots = settings
         .max_active_downloads
         .saturating_sub(u32::try_from(active).unwrap_or(u32::MAX));
+    if all_download_volumes_pressured(state) {
+        tracing::info!("no new downloads: the download volumes are waiting for the archive");
+        slots = 0;
+    }
 
     // New revisions of repositories followed with auto_fetch come first.
     // The admin asked for them, so they are fetched in dry-run mode too.

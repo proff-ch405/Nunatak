@@ -277,7 +277,7 @@ Skipped entirely when one volume has both roles.
 Copy throughput and memory are bounded: fixed-size buffers and configurable concurrency per volume pair (default: one large file at a time, which suits most storage).
 
 ### Rolling migration (snapshots larger than the download volume)
-**Not built yet.** For now a torrent larger than every download volume's whole budget downloads straight onto an archive volume.
+**Not built yet.** For now a torrent larger than every download volume's whole budget downloads straight onto an archive volume. Deferred on purpose: per-file relocation relies on how libtorrent's `rename_file` behaves across filesystems (it moves the file itself, copying when a rename fails), which has to be measured on the server over NFS before Nunatak builds on it. The plan below stands.
 
 The download volume only has to hold data in flight, not whole models. When a snapshot is larger than its free budget, it is fetched in batches of files:
 
@@ -294,7 +294,9 @@ If an archive volume accepts data more slowly than downloads arrive, the downloa
 - **High-water mark** (default 80%): no new files are selected, and active downloads are limited to the measured migration rate.
 - **Low-water mark** (default 60%): normal selection resumes.
 
-When the archive keeps up, or there is only one volume, this never triggers. Read-back verification after each copy doubles archive I/O. It is on by default, because it is the only proof the archive copy is correct before the original is deleted, and can be deferred to the periodic re-verify for users who accept that risk.
+When the archive keeps up, or there is only one volume, this never triggers.
+
+**Built (first cut):** `[backpressure] high_water_percent` (80) and `low_water_percent` (60), checked every 30 seconds for each download-only volume when an archive-only volume exists. A volume under pressure takes no new downloads (an acquire waits with "waiting for migrations to free space"; the planner starts none while every download volume is under pressure), and the engine's download rate is held to the fastest archive volume's measured rate, at least 1 MB/s. The rate is a moving average of migration copies (copy plus read-back) of files of 1 MiB or more, stored in `volume.write_bps`. Overview says when it is on. **[server test]** Read-back verification after each copy doubles archive I/O. It is on by default, because it is the only proof the archive copy is correct before the original is deleted, and can be deferred to the periodic re-verify for users who accept that risk.
 
 ### Clean up
 **Built (first cut),** as passes of the planner: a volume whose used plus reserved bytes pass the high-water mark has held torrents removed (obsolete first, then lowest score) until it is under the low-water mark; and a candidate that does not fit where its data ends up may replace held torrents that score at least `swap_margin` lower. Space on a download volume is never made by removing data, since migrations free it. De-seeding without deleting is not used yet: it saves bandwidth, not space. Blob sharing between torrents (hardlinks) is not built, so no blob check is needed yet.
@@ -339,12 +341,11 @@ JSON over HTTP under `/api/v1`, served by axum. The admin is authenticated by a 
 - `POST /downloads/tokens` creates an expiring token (default a week, at most a year). Only a hash of the token is stored. `GET /downloads/tokens` lists them, `DELETE /downloads/tokens/{id}` revokes one, and `GET /torrents/{id}/files` lists what a token could serve.
 - `GET /dl/{token}/files/{path}` serves one file with `Range`, `ETag` and `Last-Modified` (tower-http's `ServeFile`), so browsers and `curl -C -` can resume. The path is looked up in the database, never joined onto a directory. Only a seeding torrent's files are served.
 - `GET /dl/{token}/manifest.txt` lists every file URL in scope in aria2c's input format, with `out=` for the folder layout and `checksum=sha-256=` where the hash is known; `wget -i` reads the URLs. For multi-file trees this is the recommended path; a browser cannot resume a streamed archive. URLs are built from `X-Forwarded-Host`/`Host` and `X-Forwarded-Proto`.
-- Not built yet: the ZIP stream and the bandwidth cap below.
-- `GET /dl/{token}.zip` streams an uncompressed ZIP for small selections, with a size cap.
-- Files are read with ranged I/O; nothing is buffered in memory. Downloads have their own bandwidth cap so they do not starve seeding.
+- **Built (first cut):** `GET /dl/{token}/archive.zip` streams every file in scope as one uncompressed ZIP with its length announced up front, when the archive stays under 4 GB, so it needs no ZIP64 (which macOS's Archive Utility handles badly). The token's reply carries a `zip` link when that holds; larger selections use the manifest. A file that changed size ends the stream with an error.
+- Files are read with ranged I/O; nothing is buffered in memory. Downloads have their own bandwidth cap so they do not starve seeding: **built** as `[downloads] max_rate`, one cap shared by every file and ZIP download.
 
 ### Web UI
-- **Built (first cut):** a React app with no router or state library, served by nunatakd from `web/dist`. It checks `/auth/status` and shows first-time setup (with the setup code from the log) or login, then six sections: Overview (volumes with budget meters, engine, VPN, providers), Catalog (search, paging, download), Torrents (state and engine figures, file list, download links limited to a folder, remove), Jobs (progress, cancel, retry), Planner (mode, actions and best candidates, plan now) and Download links (list, revoke). Lists poll every 5 to 60 seconds; `GET /events` (server-sent events) would replace that later.
+- **Built (first cut):** a React app with no router or state library, served by nunatakd from `web/dist`. It checks `/auth/status` and shows first-time setup (with the setup code from the log) or login, then six sections: Overview (volumes with budget meters, engine, VPN, providers), Catalog (search, paging, download), Torrents (state and engine figures, file list, download links limited to a folder, remove), Jobs (progress, cancel, retry), Planner (mode, actions and best candidates, plan now) and Download links (list, revoke). **Built:** `GET /events` (server-sent events) names an area (`jobs`, `torrents`, `storage`, `audit`, `vpn`, `engine`) when a cheap summary of it changes, checked once a second per connection; views reload what they show at once. Polling remains as a slower fallback.
 - Only brand tokens are used. Dark mode keeps the approach of the placeholder page (Granite ground, on-dark text, bordered cards) until dark surface tokens are reviewed. There are no status colors: states are words, errors are marked with text and a border, and Lichen is used only for focus and the current section.
 - **Built:** an item page per snapshot (sources, pin, follow with automatic download of new revisions, a folder-by-folder file tree with what is held here, other revisions), an Add box on the Catalog page that looks up a pasted repository, link or hash, a Settings page (planner settings and followed repositories) and an Audit log page. Wide tables scroll inside their card on narrow screens.
 - Not built yet: settings other than the planner's (they stay in the config file), and the torrent file list is still flat.
@@ -352,6 +353,8 @@ JSON over HTTP under `/api/v1`, served by axum. The admin is authenticated by a 
 ## 9. CLI
 
 `nunatak` talks to the local API, so it works the same in the container and remotely.
+
+**Built (first cut):** `nunatak login` (the admin password, from `NUNATAK_PASSWORD` or a prompt; the session is kept in `~/.config/nunatak/session.json`, mode 0600, for the server it came from), `logout`, `status`, `find`, `add <query> [--hf] [--pin] [--follow]` (the best-seeded listing that is not held, else the repository from Hugging Face), `torrents`, `jobs [--watch]`, `cancel`, `retry`, `plan [--now]` and `link <torrent> [--path] [--hours]`. It ships in the container image. Not built yet: `migrate`, `verify` and `engine rebuild`, which need API routes of their own.
 
 ```
 nunatak status
