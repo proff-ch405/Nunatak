@@ -99,6 +99,9 @@ pub struct Progress {
     /// Every file fetched over HTTPS matched its SHA-256, so the engine
     /// can skip its own check when the torrent is added back.
     pub seed_mode: bool,
+    /// Files hardlinked from copies already held, and their bytes.
+    pub linked_files: u64,
+    pub linked_bytes: u64,
 }
 
 /// Who asked for a download.
@@ -376,6 +379,7 @@ async fn reserve(
     tracing::info!(job = id, torrent = %target.label, volume = %volume, size, "space reserved");
     progress.volume = Some(volume);
     progress.bytes_total = size;
+    super::crossseed::link_local(state, id, target, progress).await?;
     progress.stage = Stage::Add;
     advance(state, id, progress).await
 }
@@ -523,7 +527,10 @@ async fn download(state: &AppState, id: i64, progress: &mut Progress) -> Result<
         )));
     }
     let now = unix_now();
-    if status.total_wanted_done > progress.bytes_done || progress.progress_at.is_none() {
+    // A VPN hold pauses the torrent on purpose: the stall timer restarts
+    // when it lifts, so a hold never sends a download to HTTPS.
+    let held = state.vpn.borrow().held;
+    if held || status.total_wanted_done > progress.bytes_done || progress.progress_at.is_none() {
         progress.progress_at = Some(now);
     }
     progress.bytes_done = status.total_wanted_done;

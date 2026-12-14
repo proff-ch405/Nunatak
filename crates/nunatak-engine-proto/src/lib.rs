@@ -114,6 +114,9 @@ pub struct Settings {
     /// Use plain reads and writes instead of memory-mapped files. Can suit
     /// network filesystems; only read when the session starts.
     pub posix_disk_io: bool,
+    /// Pause every torrent: no peer connections, no announces. Nunatak
+    /// sets it while the VPN reports that it is down.
+    pub paused: bool,
 }
 
 impl Default for Settings {
@@ -129,6 +132,7 @@ impl Default for Settings {
             upload_rate_limit: 0,
             connections_limit: 0,
             posix_disk_io: false,
+            paused: false,
         }
     }
 }

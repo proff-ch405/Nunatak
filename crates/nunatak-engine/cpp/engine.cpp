@@ -156,12 +156,18 @@ Engine::Engine(const SessionConfig& config) {
   params.settings = make_settings(config);
   if (config.posix_disk_io) params.disk_io_constructor = lt::posix_disk_io_constructor;
   session_ = std::make_unique<lt::session>(std::move(params));
+  if (config.paused) session_->pause();
 }
 
 Engine::~Engine() = default;
 
 void Engine::apply_config(const SessionConfig& config) {
   session_->apply_settings(make_settings(config));
+  if (config.paused) {
+    session_->pause();
+  } else {
+    session_->resume();
+  }
 }
 
 const lt::torrent_handle& Engine::find(rust::Str torrent) const {

@@ -36,6 +36,7 @@ export interface VpnStatus {
   vpn: string | null;
   forwarded_port: number | null;
   engine_port: number | null;
+  held: boolean;
   checked_at: string | null;
   error: string | null;
 }

@@ -7,9 +7,11 @@
 //! twice does no harm.
 
 pub mod acquire;
+pub mod crossseed;
 pub mod fallback;
 pub mod hash;
 pub mod migrate;
+pub mod seeding;
 
 use std::collections::HashSet;
 use std::sync::Mutex;

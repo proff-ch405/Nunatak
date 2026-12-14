@@ -50,6 +50,7 @@ struct FakeEngine {
     /// While true, added torrents stay at 0%.
     stalled: Mutex<bool>,
     adds: Mutex<Vec<(String, bool)>>,
+    rechecks: Mutex<Vec<String>>,
     up: Mutex<bool>,
 }
 
@@ -199,6 +200,13 @@ impl TorrentEngine for FakeEngine {
                         .ok_or_else(|| EngineError::Refused("no such torrent".into()))?;
                     // Like libtorrent's reset_save_path: nothing moves.
                     t.save_path = PathBuf::from(save_path);
+                    Response::Done
+                }
+                Command::Recheck { torrent } => {
+                    // Like libtorrent: damaged pieces are fetched again.
+                    let save_path = self.torrents.lock().unwrap()[&torrent].save_path.clone();
+                    self.write_files(&save_path);
+                    self.rechecks.lock().unwrap().push(torrent);
                     Response::Done
                 }
                 other => panic!("unexpected command {other:?}"),
@@ -1376,4 +1384,149 @@ async fn the_pirate_face_index_is_seeded_and_adds_listings_fetched_on_demand() {
         .await,
         17
     );
+}
+
+#[tokio::test]
+async fn a_second_torrent_of_the_same_files_reuses_them_without_copying() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+
+    // OpenFace lists the same revision with its own torrent.
+    let v2b = "3".repeat(64);
+    let provider = store::ensure_provider(&s.state.pool, "openface", "openface")
+        .await
+        .unwrap();
+    let item = CatalogItem {
+        external_id: "org/model@v1".into(),
+        repo_type: RepoType::Model,
+        repo_id: "org/model".into(),
+        revision: Some("a".repeat(40)),
+        license: Some("mit".into()),
+        subset: None,
+        size_bytes: Some(listed_ok().iter().map(|(_, d)| d.len() as u64).sum()),
+        files: listed_ok()
+            .iter()
+            .map(|(p, d)| FileEntry {
+                path: (*p).into(),
+                size: d.len() as u64,
+                sha256: Some(sha(d)),
+                pieces_root: None,
+                format: None,
+            })
+            .collect(),
+        torrent: Some(TorrentRef {
+            infohash_v1: Some("4".repeat(40)),
+            infohash_v2: Some(v2b.clone()),
+            name: Some("model".into()),
+            piece_length: Some(16384),
+            magnet: None,
+            webseeds: vec![],
+        }),
+        tier: Some(0),
+        health: None,
+        seeders: Some(0),
+        leechers: None,
+        slice_min_seeders: None,
+        verified_witnesses: None,
+        security_status: Some("safe".into()),
+        ready: true,
+        provider_updated_at: None,
+        raw_json: None,
+    };
+    store::apply_listings(&s.state.pool, provider, &[item])
+        .await
+        .unwrap();
+
+    // Nobody seeds it: only files already on disk can complete it.
+    *s.engine.stalled.lock().unwrap() = true;
+    let req: acquire::AcquireRequest = serde_json::from_value(serde_json::json!({
+        "provider": "openface",
+        "external_id": "org/model@v1",
+    }))
+    .unwrap();
+    let job = acquire::create(&s.state, &req, acquire::Origin::Manual)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{job:?}");
+    let progress = job.progress.unwrap();
+    assert_eq!(progress["linked_files"], 2);
+    assert_eq!(progress["linked_bytes"], 5008);
+    // Added in seed mode: every file was in place.
+    let adds = s.engine.adds.lock().unwrap().clone();
+    assert!(adds.contains(&(v2b.clone(), true)), "{adds:?}");
+
+    // One copy on disk, two torrents seeding it.
+    use std::os::unix::fs::MetadataExt;
+    let torrents = s.volume.path().join("nunatak/torrents");
+    let a = std::fs::metadata(torrents.join(V2).join("model/weights.bin")).unwrap();
+    let b = std::fs::metadata(torrents.join(&v2b).join("model/weights.bin")).unwrap();
+    assert_eq!(a.ino(), b.ino());
+    assert_eq!(a.nlink(), 2);
+}
+
+#[tokio::test]
+async fn re_verification_finds_a_damaged_file_and_has_it_fetched_again() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let settings = nunatakd::scrub::Settings::default();
+
+    // Nothing wrong: a pass checks at least one file and changes nothing.
+    let r = nunatakd::scrub::run_once(&s.state, &settings)
+        .await
+        .unwrap();
+    assert!(r.checked >= 1 && r.corrupt == 0, "{r:?}");
+
+    // Damage the weights. A full cycle in one pass reads everything.
+    let weights = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model/weights.bin");
+    std::fs::write(&weights, vec![9u8; 5000]).unwrap();
+    let all = nunatakd::scrub::Settings {
+        cycle_days: 1,
+        every_minutes: 24 * 60,
+        ..settings
+    };
+    let r = nunatakd::scrub::run_once(&s.state, &all).await.unwrap();
+    assert_eq!((r.checked, r.corrupt), (2, 1), "{r:?}");
+    assert_eq!(*s.engine.rechecks.lock().unwrap(), vec![V2.to_owned()]);
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM audit_log WHERE action = 'verify.corrupt'"
+        )
+        .await,
+        1
+    );
+
+    // The engine fetched the pieces again: the next pass checks the corrupt
+    // file first and marks it verified.
+    let one = nunatakd::scrub::Settings {
+        cycle_days: 10_000,
+        ..settings
+    };
+    let r = nunatakd::scrub::run_once(&s.state, &one).await.unwrap();
+    assert_eq!((r.checked, r.repaired), (1, 1), "{r:?}");
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM replica WHERE state = 'verified'"
+        )
+        .await,
+        2
+    );
+
+    // An unmounted volume is skipped, not reported as corrupt.
+    std::fs::remove_dir_all(s.volume.path().join("nunatak")).unwrap();
+    let r = nunatakd::scrub::run_once(&s.state, &all).await.unwrap();
+    assert_eq!((r.checked, r.corrupt, r.skipped), (0, 0, 2), "{r:?}");
 }

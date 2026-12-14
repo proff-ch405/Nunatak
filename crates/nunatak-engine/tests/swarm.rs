@@ -465,3 +465,53 @@ async fn configuring_a_running_engine_moves_its_listen_port() {
     .expect("engine did not move to the new port");
     engine.shutdown(Duration::from_secs(10)).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_paused_session_transfers_nothing_until_resumed() {
+    let fx = fixture();
+    let (seeder, seed_port) = start(&fx.root.join("seeder-state")).await;
+    let torrent = add(
+        &seeder,
+        Source::metainfo(&fx.metainfo),
+        &fx.root.join("seed"),
+        vec![],
+    )
+    .await;
+    wait_for_state(&seeder, &torrent, &[TorrentState::Seeding]).await;
+
+    let (leecher, _) = start(&fx.root.join("leecher-state")).await;
+    let held = Settings {
+        paused: true,
+        ..settings()
+    };
+    leecher.request(Command::Configure(held)).await.unwrap();
+    add(
+        &leecher,
+        Source::metainfo(&fx.metainfo),
+        &fx.root.join("leech"),
+        vec![],
+    )
+    .await;
+    let connect = Command::ConnectPeer {
+        torrent: torrent.clone(),
+        addr: ([127, 0, 0, 1], seed_port).into(),
+    };
+    // Refused or ignored while paused; either way nothing moves.
+    let _ = leecher.request(connect.clone()).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(status(&leecher, &torrent).await.total_wanted_done, 0);
+
+    leecher
+        .request(Command::Configure(settings()))
+        .await
+        .unwrap();
+    leecher.request(connect).await.unwrap();
+    wait_for_state(
+        &leecher,
+        &torrent,
+        &[TorrentState::Finished, TorrentState::Seeding],
+    )
+    .await;
+    seeder.shutdown(Duration::from_secs(10)).await.unwrap();
+    leecher.shutdown(Duration::from_secs(10)).await.unwrap();
+}

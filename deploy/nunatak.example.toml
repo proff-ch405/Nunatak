@@ -30,11 +30,13 @@ index = true
 [engine]
 listen_port = 6881
 upload_rate_limit = 0        # per second, such as "20 MB"; 0 means no limit
+max_active_seeds = 0         # finished torrents seeding at once; 0 means all
 
 # Only with compose.yaml (gluetun). Remove this section otherwise.
 [vpn]
 gluetun_url = "http://127.0.0.1:8000"
 follow_forwarded_port = true
+hold_when_down = true        # pause transfers while gluetun says the VPN is down
 
 [planner]
 mode = "dry_run"             # "on" lets the planner download and remove by itself
@@ -43,3 +45,9 @@ strategy = "balanced"
 [huggingface]
 fallback = true
 stall_minutes = 30
+
+# Background re-check of stored files against their SHA-256.
+[verify]
+enabled = true
+cycle_days = 90              # every file is read once per cycle
+max_read_mib_s = 64

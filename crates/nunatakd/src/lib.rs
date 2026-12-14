@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod library;
 pub mod planner;
 pub mod providers;
+pub mod scrub;
 pub mod storage;
 pub mod vpn;
 

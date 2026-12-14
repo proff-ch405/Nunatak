@@ -47,6 +47,7 @@ pub fn session_config(s: &Settings) -> bridge::SessionConfig {
         upload_rate_limit: clamp(s.upload_rate_limit),
         connections_limit: i32::try_from(s.connections_limit).unwrap_or(i32::MAX),
         posix_disk_io: s.posix_disk_io,
+        paused: s.paused,
     }
 }
 

@@ -172,6 +172,8 @@ pub struct FileConfig {
     pub huggingface: crate::providers::huggingface::Settings,
     #[serde(default)]
     pub vpn: crate::vpn::Settings,
+    #[serde(default)]
+    pub verify: crate::scrub::Settings,
 }
 
 /// Reads and checks the config file. A missing file means defaults and no
