@@ -834,3 +834,93 @@ async fn a_torrent_larger_than_the_download_volume_goes_straight_to_the_archive(
         0
     );
 }
+
+#[tokio::test]
+async fn the_planner_removes_planned_downloads_when_over_budget_but_not_manual_ones() {
+    use nunatakd::planner::{self, Mode, Settings};
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let state = s.state.clone().with_planner(Settings {
+        mode: Mode::On,
+        protected_max_tier: None,
+        ..Settings::default()
+    });
+    // Planned, not manual.
+    let job = acquire::create(&state, &request(), acquire::Origin::Planner)
+        .await
+        .unwrap();
+    assert_eq!(settle(&state, job.id).await.state, "succeeded");
+    let dir = s.volume.path().join("nunatak/torrents").join(V2);
+    assert!(dir.exists());
+
+    // The budget shrinks below what is held.
+    sqlx::query("UPDATE volume SET budget_bytes = 4000")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let report = planner::run_once(&state).await.unwrap();
+    let removals: Vec<_> = report
+        .actions
+        .iter()
+        .filter(|a| a.kind == "remove")
+        .collect();
+    assert_eq!(removals.len(), 1, "{report:#?}");
+    assert!(removals[0].done, "{:?}", removals[0].error);
+    assert_eq!(removals[0].reason, Some("over_budget"));
+    assert!(!dir.exists(), "files deleted");
+    assert_eq!(scalar(&state, "SELECT count(*) FROM placement").await, 0);
+    assert_eq!(scalar(&state, "SELECT count(*) FROM replica").await, 0);
+    assert_eq!(scalar(&state, "SELECT used_bytes FROM volume").await, 0);
+    assert!(s.engine.torrents.lock().unwrap().is_empty());
+
+    // Fetched again by hand, it is protected.
+    sqlx::query("UPDATE volume SET budget_bytes = 1000000")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let job = acquire::create(&state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&state, job.id).await.state, "succeeded");
+    sqlx::query("UPDATE volume SET budget_bytes = 4000")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let report = planner::run_once(&state).await.unwrap();
+    assert!(report.actions.iter().all(|a| a.kind != "remove"));
+    assert_eq!(
+        serde_json::to_value(&report.held[0]).unwrap()["reason"],
+        "manual"
+    );
+    assert!(dir.exists());
+}
+
+#[tokio::test]
+async fn the_admin_can_remove_a_torrent() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let web = tempfile::tempdir().unwrap();
+    let session = nunatakd::auth::create_session(&s.state.pool).await.unwrap();
+    let app = nunatakd::router(web.path(), s.state.clone());
+    let torrent: i64 = scalar(&s.state, "SELECT torrent_id FROM placement").await;
+    let delete = || {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/torrents/{torrent}"))
+            .header(
+                "cookie",
+                format!("{}={}", nunatakd::auth::SESSION_COOKIE, session.token),
+            )
+            .header("x-csrf-token", &session.csrf_token)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = app.clone().oneshot(delete()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(!s.volume.path().join("nunatak/torrents").join(V2).exists());
+    assert_eq!(scalar(&s.state, "SELECT count(*) FROM intent").await, 0);
+    let r = app.oneshot(delete()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+}

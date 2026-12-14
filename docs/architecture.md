@@ -293,6 +293,8 @@ If an archive volume accepts data more slowly than downloads arrive, the downloa
 When the archive keeps up, or there is only one volume, this never triggers. Read-back verification after each copy doubles archive I/O. It is on by default, because it is the only proof the archive copy is correct before the original is deleted, and can be deferred to the periodic re-verify for users who accept that risk.
 
 ### Clean up
+**Built (first cut),** as passes of the planner: a volume whose used plus reserved bytes pass the high-water mark has held torrents removed (obsolete first, then lowest score) until it is under the low-water mark; and a candidate that does not fit where its data ends up may replace held torrents that score at least `swap_margin` lower. Space on a download volume is never made by removing data, since migrations free it. De-seeding without deleting is not used yet: it saves bandwidth, not space. Blob sharing between torrents (hardlinks) is not built, so no blob check is needed yet.
+
 Candidates are ranked by lowest score. The cleaner never removes anything that is pinned, followed, `manual`, or above the protected-tier threshold, and never deletes a blob that another kept torrent still references. It prefers de-seeding to deleting, and deleting a download-volume copy (when an archive copy exists) to deleting from the archive. A hysteresis band (default 5% of budget) stops add/delete thrashing.
 
 ## 7. Priority scoring

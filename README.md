@@ -11,7 +11,7 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 Early development. The daemon serves a health check, a placeholder web page and a JSON API behind an admin login. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits.
 
-A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. There is no clean-up, HTTP fallback or download UI yet, and a model larger than the download volume downloads straight onto the archive volume instead of in batches.
+A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. There is no HTTP fallback or download UI yet, and a model larger than the download volume downloads straight onto the archive volume instead of in batches.
 
 ## Planned
 
@@ -149,7 +149,7 @@ posix_disk_io = false       # plain reads and writes instead of memory-mapped fi
 
 The engine keeps its resume data in `<data dir>/engine`. When it stops it saves resume data, which can take several seconds with many torrents, so give the container time to stop (`stop_grace_period: 60s` in Compose).
 
-The planner decides what to download on its own, best score first, within each download volume's budget. It starts in dry-run mode: it works out a plan every hour and shows it at `/api/v1/plan` (each item's score is broken down by signal), but downloads nothing until `mode = "on"`. `POST /api/v1/plan` plans now. These are the defaults:
+The planner decides what to download and what to remove on its own, within each volume's budget. A volume above its fill limit has its lowest-scoring torrents removed until it is a few percent below, and a clearly better new item can replace low-scoring held data when space is short. Anything you pinned, followed or downloaded by hand, and tier 0 by default, is never removed. It starts in dry-run mode: it works out a plan every hour and shows it at `/api/v1/plan` (each item's score is broken down by signal), but downloads nothing until `mode = "on"`. `POST /api/v1/plan` plans now. These are the defaults:
 
 ```toml
 [planner]
@@ -157,9 +157,12 @@ mode = "dry_run"              # "off", "dry_run" or "on"
 strategy = "balanced"         # "endangered-first", "user-first" or "balanced"
 interval_minutes = 60
 max_active_downloads = 2
-fill_percent = 90             # of each download volume's budget
+fill_percent = 90             # high-water mark, of each volume's budget
+hysteresis_percent = 5        # clean-up goes down to fill_percent minus this
 min_score = 0.0
 allowed_security = ["safe"]   # OpenFace listings with another security status are skipped
+protected_max_tier = 0        # never remove tiers at or below this; -1 for none
+swap_margin = 1.0             # how much better a new item must score to replace held data
 
 [planner.weights]             # optional: replaces the strategy's weight for a signal
 # tier = 2.0
@@ -169,7 +172,7 @@ allowed_security = ["safe"]   # OpenFace listings with another security status a
 # size = 1.0
 ```
 
-Downloads the planner starts can be removed by the clean-up step later. Downloads you start by hand with `/api/v1/acquire` are kept.
+Downloads the planner starts can be removed by it later. Downloads you start by hand with `/api/v1/acquire` are kept until you remove them with `DELETE /api/v1/torrents/{id}`.
 
 ## License
 

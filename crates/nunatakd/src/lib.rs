@@ -228,6 +228,37 @@ async fn acquire(
     }
 }
 
+async fn remove_torrent(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Response {
+    use planner::cleanup::RemoveError;
+    // The admin removed it, so it no longer counts as kept by hand.
+    let unmark = sqlx::query(
+        "DELETE FROM intent WHERE kind = 'manual' AND snapshot_id =
+             (SELECT l.snapshot_id FROM torrent t JOIN listing l ON l.id = t.listing_id
+              WHERE t.id = ?1)",
+    )
+    .bind(id);
+    match planner::cleanup::remove(&state, id).await {
+        Ok(bytes) => {
+            if let Err(e) = unmark.execute(&state.pool).await {
+                tracing::warn!(torrent = id, "cannot clear the manual mark: {e}");
+            }
+            let _ = jobs::audit(
+                &state.pool,
+                "torrent.remove",
+                &format!("torrent/{id}"),
+                serde_json::json!({ "bytes": bytes, "by": "admin" }),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e @ RemoveError::NotRemovable(_)) => auth::error(StatusCode::CONFLICT, e.to_string()),
+        Err(e) => {
+            tracing::error!("cannot remove torrent {id}: {e}");
+            auth::error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    }
+}
+
 async fn get_plan(State(state): State<AppState>) -> Response {
     match state.planner.report().await {
         Some(report) => Json(report).into_response(),
@@ -333,6 +364,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/engine", get(get_engine))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
+        .route("/torrents/{id}", axum::routing::delete(remove_torrent))
         .route("/plan", get(get_plan).post(run_plan))
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job))

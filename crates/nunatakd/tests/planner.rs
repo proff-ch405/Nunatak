@@ -101,14 +101,15 @@ async fn dry_run_shows_the_plan_and_changes_nothing() {
     let fetched: Vec<_> = report
         .actions
         .iter()
-        .map(|a| a.external_id.as_str())
+        .map(|a| a.external_id.as_deref().unwrap())
         .collect();
     assert_eq!(fetched, vec!["org/m1@v1", "org/m2@v1"]);
     assert!(report.actions.iter().all(|a| a.job_id.is_none()));
     assert_eq!(report.counts["security"], 1);
     assert_eq!(report.counts["no_room"], 1);
     assert_eq!(report.counts["no_slot"], 1);
-    assert_eq!(report.room[0].bytes, 900);
+    assert_eq!(report.volumes[0].budget, 1000);
+    assert_eq!(report.volumes[0].committed, 0);
     assert_eq!(count(&state, "SELECT count(*) FROM job").await, 0);
     assert_eq!(count(&state, "SELECT count(*) FROM reservation").await, 0);
     assert_eq!(state.planner.report().await.unwrap(), report);
