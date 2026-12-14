@@ -17,7 +17,7 @@ export function detailText(detail: unknown): string {
 
 /** Everything the admin and the daemon changed, newest first. */
 export function Audit() {
-  const first = useLoad((s) => api<AuditEntry[]>(`/audit?limit=${PAGE}`, { signal: s }), "", 30_000);
+  const first = useLoad((s) => api<AuditEntry[]>(`/audit?limit=${PAGE}`, { signal: s }), "", 30_000, ["audit"]);
   const [older, setOlder] = useState<AuditEntry[]>([]);
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);

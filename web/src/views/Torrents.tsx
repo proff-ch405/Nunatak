@@ -106,7 +106,7 @@ function LinkMaker({ torrentId }: { torrentId: number }) {
 }
 
 export function Torrents() {
-  const held = useLoad((s) => api<Held[]>("/torrents", { signal: s }), "", 10_000);
+  const held = useLoad((s) => api<Held[]>("/torrents", { signal: s }), "", 30_000, ["torrents"]);
   const [open, setOpen] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 

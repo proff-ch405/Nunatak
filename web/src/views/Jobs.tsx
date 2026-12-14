@@ -31,7 +31,7 @@ export function summary(job: Job): string {
 
 export function Jobs() {
   const [state, setState] = useState("");
-  const jobs = useLoad((s) => api<Job[]>(`/jobs${state ? `?state=${state}` : ""}`, { signal: s }), state, 5_000);
+  const jobs = useLoad((s) => api<Job[]>(`/jobs${state ? `?state=${state}` : ""}`, { signal: s }), state, 15_000, ["jobs"]);
   const [error, setError] = useState<string | null>(null);
 
   const act = async (id: number, action: "cancel" | "retry") => {

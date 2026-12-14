@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod downloads;
 pub mod engine;
+pub mod events;
 pub mod jobs;
 pub mod library;
 pub mod planner;
@@ -409,6 +410,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/catalog", get(get_catalog))
         .route("/engine", get(get_engine))
         .route("/vpn", get(get_vpn))
+        .route("/events", get(events::events))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
         .route("/torrents/{id}", axum::routing::delete(remove_torrent))

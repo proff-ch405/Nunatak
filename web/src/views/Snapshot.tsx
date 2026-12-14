@@ -9,7 +9,7 @@ const TREE_PAGE = 200;
 
 /** One snapshot: what it is, who lists it, what is held, and its files. */
 export function Snapshot({ id }: { id: number }) {
-  const snap = useLoad((s) => api<SnapshotData>(`/snapshots/${id}`, { signal: s }), String(id));
+  const snap = useLoad((s) => api<SnapshotData>(`/snapshots/${id}`, { signal: s }), String(id), undefined, ["torrents", "audit"]);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
 

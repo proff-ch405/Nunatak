@@ -17,9 +17,9 @@ function Meter({ used, reserved, budget }: { used: number; reserved: number; bud
 }
 
 export function Overview() {
-  const storage = useLoad((s) => api<Storage>("/storage", { signal: s }), "", EVERY_MS);
-  const engine = useLoad((s) => api<EngineStatus>("/engine", { signal: s }), "", EVERY_MS);
-  const vpn = useLoad((s) => api<VpnStatus>("/vpn", { signal: s }), "", EVERY_MS);
+  const storage = useLoad((s) => api<Storage>("/storage", { signal: s }), "", EVERY_MS, ["storage"]);
+  const engine = useLoad((s) => api<EngineStatus>("/engine", { signal: s }), "", EVERY_MS, ["engine"]);
+  const vpn = useLoad((s) => api<VpnStatus>("/vpn", { signal: s }), "", EVERY_MS, ["vpn"]);
   const providers = useLoad((s) => api<Provider[]>("/providers", { signal: s }), "", EVERY_MS);
 
   return (

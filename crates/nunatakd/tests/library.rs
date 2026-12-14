@@ -391,3 +391,47 @@ async fn planner_settings_are_saved_and_reset() {
     assert_eq!(v["saved"], false);
     assert_eq!(s.state.planner.settings(), Settings::default());
 }
+
+#[tokio::test]
+async fn the_event_stream_names_what_changed() {
+    let s = setup().await;
+    let req = Request::builder()
+        .uri("/api/v1/events")
+        .header(
+            "cookie",
+            format!("{}={}", nunatakd::auth::SESSION_COOKIE, s.session.token),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = s.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let mut body = resp.into_body();
+
+    // Pinning writes the audit log.
+    let id = s.snapshot_id('b').await;
+    let (status, _) = s
+        .call("PUT", &format!("/api/v1/snapshots/{id}/pin"), None)
+        .await;
+    assert!(status.is_success());
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !seen.contains("data: audit") {
+            let frame = body.frame().await.unwrap().unwrap();
+            if let Some(data) = frame.data_ref() {
+                seen.push_str(&String::from_utf8_lossy(data));
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no audit event in {seen:?}"));
+    assert!(seen.contains("event: change"));
+
+    // Not for anonymous callers.
+    let anon = Request::builder()
+        .uri("/api/v1/events")
+        .body(Body::empty())
+        .unwrap();
+    let resp = s.app.clone().oneshot(anon).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
