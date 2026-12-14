@@ -14,25 +14,31 @@ use futures_util::StreamExt;
 #[derive(Debug)]
 pub struct Throttle {
     /// Bytes per second; 0 means no cap.
-    rate: u64,
+    rate: std::sync::atomic::AtomicU64,
     next: Mutex<Instant>,
 }
 
 impl Throttle {
     pub fn new(rate: u64) -> Self {
         Self {
-            rate,
+            rate: std::sync::atomic::AtomicU64::new(rate),
             next: Mutex::new(Instant::now()),
         }
     }
 
     pub fn rate(&self) -> u64 {
-        self.rate
+        self.rate.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Changes the cap, for downloads in progress too; 0 for none.
+    pub fn set_rate(&self, rate: u64) {
+        self.rate.store(rate, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// How long to wait before sending `bytes`.
     fn book(&self, bytes: usize) -> Duration {
-        if self.rate == 0 {
+        let rate = self.rate();
+        if rate == 0 {
             return Duration::ZERO;
         }
         let now = Instant::now();
@@ -40,7 +46,7 @@ impl Throttle {
         // Unused time is not saved up beyond one second.
         let earliest = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
         let start = (*next).max(earliest);
-        let cost = Duration::from_secs_f64(bytes as f64 / self.rate as f64);
+        let cost = Duration::from_secs_f64(bytes as f64 / rate as f64);
         *next = start + cost;
         start.saturating_duration_since(now)
     }
@@ -54,9 +60,6 @@ impl Throttle {
 
     /// Wraps a response body so it is sent no faster than the cap.
     pub fn body(self: &std::sync::Arc<Self>, body: Body) -> Body {
-        if self.rate == 0 {
-            return body;
-        }
         let throttle = self.clone();
         let stream = body.into_data_stream().then(move |chunk| {
             let throttle = throttle.clone();

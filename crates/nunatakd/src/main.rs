@@ -52,7 +52,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = AppState::new(pool, volumes)
         .with_auth(nunatakd::auth::Auth::new(config.cookie_secure))
         .with_planner(file.planner.clone())
-        .with_download_rate(file.downloads.max_rate);
+        .with_download_rate(file.downloads.max_rate)
+        .with_transfers(nunatakd::settings::Transfers::from_file(
+            &file.engine,
+            &file.downloads,
+        ));
     if file.huggingface.fallback {
         // Only needed for gated repositories whose terms the user accepted
         // on Hugging Face. Never logged.
@@ -130,7 +134,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     state = state.with_backpressure(file.backpressure);
     nunatakd::jobs::acquire::spawn_reconciler(&state);
-    nunatakd::jobs::seeding::spawn(&state, file.engine.max_active_seeds);
+    nunatakd::settings::load_saved(&state)
+        .await
+        .map_err(|e| format!("cannot read saved settings: {e}"))?;
+    nunatakd::jobs::seeding::spawn(&state);
     nunatakd::storage::pressure::spawn(&state, file.backpressure);
     tokio::spawn(nunatakd::scrub::run(state.clone(), file.verify.clone()));
     nunatakd::planner::load_saved(&state)

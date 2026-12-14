@@ -102,15 +102,23 @@ pub async fn balance(state: &AppState, limit: usize) -> Result<(usize, usize), E
 
 /// Balances every few minutes while the engine runs. A limit of 0 turns
 /// this off.
-pub fn spawn(state: &AppState, limit: u32) {
-    if limit == 0 {
-        return;
-    }
+pub fn spawn(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
+        let mut was_limited = false;
         loop {
-            if state.engine.borrow().state == State::Running
-                && let Err(e) = balance(&state, limit as usize).await
+            // Read each round: the admin can change it while Nunatak runs.
+            let limit = state.transfers.get().max_active_seeds;
+            // With no limit, resume what an earlier limit paused, once.
+            let effective = match (limit, was_limited) {
+                (0, true) => Some(usize::MAX),
+                (0, false) => None,
+                (n, _) => Some(n as usize),
+            };
+            was_limited = limit > 0;
+            if let Some(limit) = effective
+                && state.engine.borrow().state == State::Running
+                && let Err(e) = balance(&state, limit).await
             {
                 tracing::warn!("cannot balance the active seeding set: {e}");
             }

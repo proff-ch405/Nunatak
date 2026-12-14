@@ -271,3 +271,17 @@ export interface PlannerSettingsView {
   file: PlannerSettings;
   saved: boolean;
 }
+
+/** Rates and the active seeding set, from `/settings/transfers`. Bytes per second; 0 for none. */
+export interface Transfers {
+  download_rate_limit: number;
+  upload_rate_limit: number;
+  max_active_seeds: number;
+  client_max_rate: number;
+}
+
+export interface TransfersView {
+  settings: Transfers;
+  file: Transfers;
+  saved: boolean;
+}

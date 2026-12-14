@@ -16,6 +16,17 @@ import { useLoad } from "../useLoad";
 
 const PAGE = 50;
 
+const GB = 1e9;
+/** Size ranges offered as a filter. */
+export const SIZES: Record<string, { min?: number; max?: number }> = {
+  "under 10 GB": { max: 10 * GB },
+  "10 to 100 GB": { min: 10 * GB, max: 100 * GB },
+  "100 GB to 1 TB": { min: 100 * GB, max: 1000 * GB },
+  "over 1 TB": { min: 1000 * GB },
+};
+/** Common file formats of model weights and datasets. */
+const FORMATS = ["safetensors", "gguf", "bin", "pt", "onnx", "parquet", "jsonl", "arrow", "csv"];
+
 /** One table of catalog listings, used for search results and lookups. */
 function Listings({ rows, onNotice }: { rows: CatalogRow[]; onNotice: (n: Notice) => void }) {
   return (
@@ -249,12 +260,26 @@ export function Catalog() {
   const [q, setQ] = useState("");
   const [provider, setProvider] = useState("");
   const [held, setHeld] = useState("");
+  const [repoType, setRepoType] = useState("");
+  const [tier, setTier] = useState("");
+  const [health, setHealth] = useState("");
+  const [format, setFormat] = useState("");
+  const [size, setSize] = useState("");
+  const [sort, setSort] = useState("repo");
   const [offset, setOffset] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const query = new URLSearchParams({ limit: String(PAGE), offset: String(offset) });
   if (q) query.set("q", q);
   if (provider) query.set("provider", provider);
   if (held) query.set("held", held);
+  if (repoType) query.set("repo_type", repoType);
+  if (tier) query.set("tier", tier);
+  if (health) query.set("health", health);
+  if (format) query.set("format", format);
+  const range = SIZES[size];
+  if (range?.min !== undefined) query.set("min_size", String(range.min));
+  if (range?.max !== undefined) query.set("max_size", String(range.max));
+  if (sort !== "repo") query.set("sort", sort);
   const page = useLoad((s) => api<CatalogPage>(`/catalog?${query}`, { signal: s }), query.toString());
   const providers = useLoad((s) => api<Provider[]>("/providers", { signal: s }));
 
@@ -308,6 +333,64 @@ export function Catalog() {
               <option value="">everything</option>
               <option value="true">held here</option>
               <option value="false">not held</option>
+            </select>
+          </label>
+          <label>
+            Type
+            <select value={repoType} onChange={(e) => filter(setRepoType)(e.target.value)}>
+              <option value="">all</option>
+              <option value="model">models</option>
+              <option value="dataset">datasets</option>
+            </select>
+          </label>
+          <label>
+            Tier
+            <select value={tier} onChange={(e) => filter(setTier)(e.target.value)}>
+              <option value="">all</option>
+              <option value="0">0</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+            </select>
+          </label>
+          <label>
+            Health
+            <select value={health} onChange={(e) => filter(setHealth)(e.target.value)}>
+              <option value="">all</option>
+              <option value="endangered">endangered (0 to 2 seeders)</option>
+              <option value="vulnerable">vulnerable (3 to 9)</option>
+              <option value="immortal">immortal (10 or more)</option>
+            </select>
+          </label>
+          <label>
+            Format
+            <select value={format} onChange={(e) => filter(setFormat)(e.target.value)}>
+              <option value="">all</option>
+              {FORMATS.map((f) => (
+                <option key={f} value={f}>
+                  {f}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Size
+            <select value={size} onChange={(e) => filter(setSize)(e.target.value)}>
+              <option value="">any</option>
+              {Object.keys(SIZES).map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Order
+            <select value={sort} onChange={(e) => filter(setSort)(e.target.value)}>
+              <option value="repo">by name</option>
+              <option value="seeders">fewest seeders first</option>
+              <option value="most_seeders">most seeders first</option>
+              <option value="size">largest first</option>
+              <option value="smallest">smallest first</option>
             </select>
           </label>
         </div>

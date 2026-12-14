@@ -13,6 +13,7 @@ pub mod library;
 pub mod planner;
 pub mod providers;
 pub mod scrub;
+pub mod settings;
 pub mod storage;
 pub mod throttle;
 pub mod vpn;
@@ -66,6 +67,8 @@ pub struct AppState {
     pub engine_control: Option<engine::PortControl>,
     /// High- and low-water marks, and whether rolling migration is on.
     pub backpressure: storage::pressure::Settings,
+    /// Rates and the active seeding set, changeable from the web UI.
+    pub transfers: Arc<settings::TransferSettings>,
 }
 
 impl AppState {
@@ -86,7 +89,14 @@ impl AppState {
             pressure: storage::pressure::shared(),
             engine_control: None,
             backpressure: storage::pressure::Settings::default(),
+            transfers: Arc::new(settings::TransferSettings::default()),
         }
+    }
+
+    /// Starts from these transfer settings, usually the config file's.
+    pub fn with_transfers(mut self, file: settings::Transfers) -> Self {
+        self.transfers = Arc::new(settings::TransferSettings::new(file));
+        self
     }
 
     pub fn with_backpressure(mut self, settings: storage::pressure::Settings) -> Self {
@@ -448,6 +458,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .nest("/downloads", downloads::admin_routes())
         .merge(library::routes())
         .merge(admin::routes())
+        .merge(settings::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,

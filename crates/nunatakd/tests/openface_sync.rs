@@ -95,6 +95,33 @@ async fn full_sync_then_not_modified() {
     assert!(datasets["items"][0]["subset"].is_string());
     let page = get_json(app.clone(), "/api/v1/catalog?limit=2&offset=4").await;
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    let sorted = get_json(app.clone(), "/api/v1/catalog?sort=size").await;
+    let sizes: Vec<i64> = sorted["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["size_bytes"].as_i64().unwrap_or(0))
+        .collect();
+    assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{sizes:?}");
+    let big = sizes[0];
+    let at_least = get_json(app.clone(), &format!("/api/v1/catalog?min_size={big}")).await;
+    assert!(at_least["total"].as_i64().unwrap() >= 1);
+    let at_most = get_json(
+        app.clone(),
+        &format!("/api/v1/catalog?max_size={}", big - 1),
+    )
+    .await;
+    assert_eq!(
+        at_least["total"].as_i64().unwrap() + at_most["total"].as_i64().unwrap(),
+        5 - sizes.iter().filter(|s| **s == 0).count() as i64
+    );
+    let none = get_json(app.clone(), "/api/v1/catalog?format=nosuchformat").await;
+    assert_eq!(none["total"], 0);
+    let parquet = get_json(app.clone(), "/api/v1/catalog?format=.PARQUET").await;
+    let tensors = get_json(app.clone(), "/api/v1/catalog?format=safetensors").await;
+    assert!(parquet["total"].as_i64().unwrap() >= 1);
+    assert!(tensors["total"].as_i64().unwrap() >= 1);
+    assert!(parquet["total"].as_i64().unwrap() + tensors["total"].as_i64().unwrap() <= 5);
     let arc = get_json(app, "/api/v1/catalog?q=ai2_arc").await;
     assert_eq!(arc["items"][0]["health"], "immortal");
     assert_eq!(arc["items"][0]["file_count"], 8);

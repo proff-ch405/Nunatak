@@ -375,6 +375,9 @@ pub struct Live {
     /// A lower download rate than the config file's, bytes per second,
     /// while the archive is behind.
     pub download_limit: Option<u64>,
+    /// Download and upload rates set from the web UI, replacing the config
+    /// file's. Bytes per second; 0 for none.
+    pub rates: Option<(u64, u64)>,
 }
 
 /// Changes the engine's listen port or holds its torrents while it runs,
@@ -412,6 +415,16 @@ impl PortControl {
 
     pub fn held(&self) -> bool {
         self.0.borrow().hold
+    }
+
+    /// Replaces the config file's download and upload rates, or goes back
+    /// to them with None.
+    pub fn set_rates(&self, rates: Option<(u64, u64)>) {
+        self.0.send_if_modified(|l| {
+            let changed = l.rates != rates;
+            l.rates = rates;
+            changed
+        });
     }
 
     /// Holds downloads to `limit` bytes per second, or lifts that with None.
@@ -499,6 +512,10 @@ async fn supervise(
             None => settings.clone(),
         };
         s.hold = live.hold;
+        if let Some((down, up)) = live.rates {
+            s.download_rate_limit = down;
+            s.upload_rate_limit = up;
+        }
         if let Some(limit) = live.download_limit {
             s.download_rate_limit = match s.download_rate_limit {
                 0 => limit,

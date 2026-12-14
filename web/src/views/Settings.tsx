@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { api, errorText } from "../api";
-import { when } from "../format";
-import type { Follow, PlannerSettings, PlannerSettingsView } from "../types";
+import { bytes, when } from "../format";
+import type { Follow, PlannerSettings, PlannerSettingsView, Provider, Storage, Transfers, TransfersView, VpnStatus } from "../types";
 import { useLoad } from "../useLoad";
 
 const WEIGHTS = ["tier", "scarcity", "intent", "usage", "size"] as const;
@@ -10,9 +10,143 @@ const WEIGHTS = ["tier", "scarcity", "intent", "usage", "size"] as const;
 export function Settings() {
   return (
     <div className="stack">
+      <TransfersForm />
       <PlannerForm />
       <Follows />
+      <Configuration />
     </div>
+  );
+}
+
+const MB = 1_000_000;
+/** Rate fields, shown in MB/s. */
+const RATES: { key: keyof Transfers; label: string; hint: string }[] = [
+  { key: "download_rate_limit", label: "Torrent downloads (MB/s)", hint: "All torrents together." },
+  { key: "upload_rate_limit", label: "Torrent uploads (MB/s)", hint: "Seeding, all torrents together." },
+  { key: "client_max_rate", label: "Client downloads (MB/s)", hint: "Files served to download links, together." },
+];
+
+/** Speed limits and the active seeding set, applied at once. */
+export function TransfersForm() {
+  const view = useLoad((s) => api<TransfersView>("/settings/transfers", { signal: s }));
+  const [draft, setDraft] = useState<Transfers | null>(null);
+  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  if (view.error) return <p className="error">{view.error}</p>;
+  if (!view.data) return <p className="muted">Loading…</p>;
+  const current = draft ?? view.data.settings;
+  const set = (key: keyof Transfers, value: number) => setDraft({ ...current, [key]: value });
+  const complete = Object.values(current).every((n) => Number.isFinite(n) && n >= 0);
+
+  const send = async (method: "PUT" | "DELETE", body?: Transfers) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await api<TransfersView>("/settings/transfers", body ? { method, body } : { method });
+      setDraft(null);
+      view.reload();
+      setNotice({ text: method === "PUT" ? "Saved and applied." : "Back to the config file's values.", error: false });
+    } catch (err) {
+      setNotice({ text: errorText(err), error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="card wide" aria-labelledby="transfers-heading">
+      <h2 id="transfers-heading">Transfers</h2>
+      <p className="muted small">
+        0 means no limit. Changes apply at once.{" "}
+        {view.data.saved ? "These values replace the config file's until you reset them." : "These values come from the config file."}
+      </p>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void send("PUT", current);
+        }}
+      >
+        <div className="form-grid">
+          {RATES.map((r) => (
+            <label key={r.key}>
+              {r.label}
+              <input
+                type="number"
+                min={0}
+                step="any"
+                value={Number.isFinite(current[r.key]) ? current[r.key] / MB : ""}
+                onChange={(e) => set(r.key, e.target.value.trim() === "" ? NaN : Math.round(Number(e.target.value) * MB))}
+              />
+              <span className="hint">{r.hint}</span>
+            </label>
+          ))}
+          <label>
+            Torrents seeding at once
+            <input
+              type="number"
+              min={0}
+              value={Number.isFinite(current.max_active_seeds) ? current.max_active_seeds : ""}
+              onChange={(e) => set("max_active_seeds", e.target.value.trim() === "" ? NaN : Number(e.target.value))}
+            />
+            <span className="hint">The rest pause; those with the fewest seeders elsewhere run first.</span>
+          </label>
+        </div>
+        {notice && (
+          <p className={notice.error ? "error" : "notice"} role="status">
+            {notice.text}
+          </p>
+        )}
+        <div className="inline">
+          <button type="submit" disabled={busy || draft === null || !complete}>
+            Save
+          </button>
+          {draft !== null && (
+            <button type="button" className="quiet" disabled={busy} onClick={() => setDraft(null)}>
+              Discard changes
+            </button>
+          )}
+          {view.data.saved && (
+            <button type="button" className="quiet" disabled={busy} onClick={() => void send("DELETE")}>
+              Reset to the config file
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+}
+
+/** What the config file sets up, which only it can change. */
+function Configuration() {
+  const storage = useLoad((s) => api<Storage>("/storage", { signal: s }));
+  const providers = useLoad((s) => api<Provider[]>("/providers", { signal: s }));
+  const vpn = useLoad((s) => api<VpnStatus>("/vpn", { signal: s }));
+  return (
+    <section className="card wide" aria-labelledby="config-heading">
+      <h2 id="config-heading">Configuration</h2>
+      <p className="muted small">Set in the config file. Restart Nunatak after changing it.</p>
+      <h3 className="small">Volumes</h3>
+      <ul className="plain">
+        {(storage.data?.volumes ?? []).map((v) => (
+          <li key={v.name}>
+            <strong>{v.name}</strong> <span className="muted">{v.path}</span>: {v.roles.join(" and ")}, budget {bytes(v.budget_bytes)}
+          </li>
+        ))}
+        {storage.data && storage.data.volumes.length === 0 && <li className="muted">None configured.</li>}
+      </ul>
+      <h3 className="small">Providers</h3>
+      <ul className="plain">
+        {(providers.data ?? []).map((p) => (
+          <li key={p.name}>
+            <strong>{p.name}</strong>: {p.enabled ? "syncing" : "off"}
+            {p.last_sync_at && <span className="muted">, last synced {when(p.last_sync_at)}</span>}
+          </li>
+        ))}
+      </ul>
+      <h3 className="small">VPN</h3>
+      <p>{vpn.data ? (vpn.data.configured ? `Through ${vpn.data.vpn ?? "gluetun"}.` : "Not configured.") : "…"}</p>
+    </section>
   );
 }
 
