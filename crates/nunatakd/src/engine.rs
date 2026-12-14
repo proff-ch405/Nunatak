@@ -175,7 +175,21 @@ pub struct Status {
     pub last_error: Option<String>,
     /// Every torrent is paused because the VPN is down.
     pub held: bool,
+    /// Recent files the engine could not move (newest last), for the jobs
+    /// that asked.
+    pub rename_failures: Vec<RenameFailure>,
 }
+
+/// A file the engine could not move to where it was asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenameFailure {
+    pub torrent: String,
+    pub index: u32,
+    pub message: String,
+}
+
+/// How many rename failures `Status` keeps.
+const RENAME_FAILURES_KEPT: usize = 200;
 
 impl Status {
     pub fn new(state: State) -> Self {
@@ -187,6 +201,7 @@ impl Status {
             restarts: 0,
             last_error: None,
             held: false,
+            rename_failures: Vec::new(),
         }
     }
 }
@@ -620,6 +635,13 @@ async fn watch_engine(
                 Ok(Event::ListenFailed { message, .. }) => {
                     tracing::warn!("torrent engine cannot listen: {message}");
                     status.send_modify(|s| s.last_error = Some(message));
+                }
+                Ok(Event::FileRenameFailed { torrent, index, message }) => {
+                    status.send_modify(|s| {
+                        s.rename_failures.push(RenameFailure { torrent, index, message });
+                        let extra = s.rename_failures.len().saturating_sub(RENAME_FAILURES_KEPT);
+                        s.rename_failures.drain(..extra);
+                    });
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

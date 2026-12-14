@@ -181,6 +181,8 @@ export interface Follow {
   repo_type: string;
   repo_id: string;
   auto_fetch: boolean;
+  /** File patterns automatic downloads fetch; empty for every file. */
+  file_filter?: string[];
   created_at?: string | null;
 }
 

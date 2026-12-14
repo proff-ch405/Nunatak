@@ -31,12 +31,17 @@ const EVERY: Duration = Duration::from_secs(30);
 /// [backpressure]
 /// high_water_percent = 80
 /// low_water_percent = 60
+/// rolling = true
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub high_water_percent: u8,
     pub low_water_percent: u8,
+    /// Fetch a torrent larger than every download volume a few files at a
+    /// time, moving each to the archive as it completes. Off: such a
+    /// torrent downloads straight onto an archive volume.
+    pub rolling: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +49,7 @@ impl Default for Settings {
         Self {
             high_water_percent: 80,
             low_water_percent: 60,
+            rolling: true,
         }
     }
 }

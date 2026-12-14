@@ -7,11 +7,12 @@ export function rowLabel(r: CatalogRow): string {
   return r.subset ? `${r.repo_id} (${r.subset})` : r.repo_id;
 }
 
-/** Starts a download of one catalog listing and says what happened. */
-export async function startDownload(r: CatalogRow): Promise<Notice> {
+/** Starts a download of one catalog listing, or of the chosen files in it, and says what happened. */
+export async function startDownload(r: CatalogRow, files: string[] = []): Promise<Notice> {
   const label = rowLabel(r);
   try {
-    const job = await api<Job>("/acquire", { method: "POST", body: { provider: r.provider, external_id: r.external_id } });
+    const body = { provider: r.provider, external_id: r.external_id, ...(files.length > 0 ? { files } : {}) };
+    const job = await api<Job>("/acquire", { method: "POST", body });
     return { text: `Queued ${label} as job ${job.id}. Follow it under Jobs.`, error: false };
   } catch (err) {
     return { text: `${label}: ${errorText(err)}`, error: true };

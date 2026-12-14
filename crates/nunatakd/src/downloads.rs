@@ -128,7 +128,7 @@ pub async fn files(state: &AppState, scope: &Scope) -> Result<Vec<ServedFile>, s
          FROM torrent_file f
          JOIN placement p ON p.torrent_id = f.torrent_id AND p.engine_state = 'seeding'
          LEFT JOIN blob b ON b.id = f.blob_id
-         WHERE f.torrent_id = ?1
+         WHERE f.torrent_id = ?1 AND f.wanted = 1
          ORDER BY f.file_index",
     )
     .bind(scope.torrent_id)

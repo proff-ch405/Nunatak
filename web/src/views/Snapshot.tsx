@@ -12,6 +12,9 @@ export function Snapshot({ id }: { id: number }) {
   const snap = useLoad((s) => api<SnapshotData>(`/snapshots/${id}`, { signal: s }), String(id), undefined, ["torrents", "audit"]);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
+  // Files and folders to fetch; empty means every file.
+  const [chosen, setChosen] = useState<string[]>([]);
+  const toggle = (p: string) => setChosen((c) => (c.includes(p) ? c.filter((x) => x !== p) : [...c, p]));
 
   const change = async (what: () => Promise<unknown>) => {
     setBusy(true);
@@ -31,8 +34,10 @@ export function Snapshot({ id }: { id: number }) {
   if (!s) return <p className="muted">Loading…</p>;
 
   const repoKey = `repo_type=${encodeURIComponent(s.repo_type)}&repo_id=${encodeURIComponent(s.repo_id)}`;
-  const follow = (autoFetch: boolean) =>
-    change(() => api("/follows", { method: "PUT", body: { repo_type: s.repo_type, repo_id: s.repo_id, auto_fetch: autoFetch } }));
+  const follow = (autoFetch: boolean, filter: string[] = s.follow?.file_filter ?? []) =>
+    change(() =>
+      api("/follows", { method: "PUT", body: { repo_type: s.repo_type, repo_id: s.repo_id, auto_fetch: autoFetch, file_filter: filter } }),
+    );
 
   return (
     <div className="stack">
@@ -113,12 +118,16 @@ export function Snapshot({ id }: { id: number }) {
                 </button>
               )}
             </div>
+            {s.follow?.auto_fetch && (
+              <FollowFilter key={(s.follow.file_filter ?? []).join("\n")} filter={s.follow.file_filter ?? []} busy={busy} onSave={(f) => void follow(true, f)} />
+            )}
           </div>
         </div>
       </section>
 
       <section className="card wide" aria-labelledby="sources-heading">
         <h2 id="sources-heading">Sources</h2>
+        <Chosen chosen={chosen} onClear={() => setChosen([])} onAdd={(p) => setChosen((c) => (c.includes(p) ? c : [...c, p]))} />
         <div className="table-scroll">
           <table>
             <thead>
@@ -152,8 +161,8 @@ export function Snapshot({ id }: { id: number }) {
                     {r.held ? (
                       <span className="muted small">Held</span>
                     ) : (
-                      <button type="button" className="small-button" onClick={() => void startDownload(r).then(setNotice)}>
-                        Download
+                      <button type="button" className="small-button" onClick={() => void startDownload(r, chosen).then(setNotice)}>
+                        {chosen.length > 0 ? "Download chosen" : "Download"}
                       </button>
                     )}
                   </td>
@@ -174,7 +183,7 @@ export function Snapshot({ id }: { id: number }) {
         )}
       </section>
 
-      <FileTree id={id} />
+      <FileTree id={id} chosen={chosen} onToggle={toggle} />
 
       {s.other_revisions.length > 0 && (
         <section className="card wide" aria-labelledby="revisions-heading">
@@ -199,7 +208,7 @@ export function Snapshot({ id }: { id: number }) {
 }
 
 /** Folder-by-folder view of a snapshot's files, so huge trees stay quick. */
-function FileTree({ id }: { id: number }) {
+function FileTree({ id, chosen, onToggle }: { id: number; chosen: string[]; onToggle: (path: string) => void }) {
   const [path, setPath] = useState("");
   const [offset, setOffset] = useState(0);
   const query = new URLSearchParams({ path, offset: String(offset), limit: String(TREE_PAGE) });
@@ -235,6 +244,9 @@ function FileTree({ id }: { id: number }) {
         <table>
           <thead>
             <tr>
+              <th>
+                <span className="visually-hidden">Choose</span>
+              </th>
               <th>Name</th>
               <th className="num">Size</th>
               <th className="num">Held here</th>
@@ -243,6 +255,14 @@ function FileTree({ id }: { id: number }) {
           <tbody>
             {page.data?.entries.map((e) => (
               <tr key={e.path}>
+                <td>
+                  <input
+                    type="checkbox"
+                    aria-label={`Choose ${e.dir ? "folder" : "file"} ${e.name}`}
+                    checked={chosen.includes(e.dir ? `${e.path}/` : e.path)}
+                    onChange={() => onToggle(e.dir ? `${e.path}/` : e.path)}
+                  />
+                </td>
                 <td className="repo">
                   {e.dir ? (
                     <button type="button" className="link-button" onClick={() => open(e.path)}>
@@ -280,5 +300,70 @@ function FileTree({ id }: { id: number }) {
         </div>
       )}
     </section>
+  );
+}
+
+/** What a download will fetch: every file, or the chosen files, folders and patterns. */
+function Chosen({ chosen, onClear, onAdd }: { chosen: string[]; onClear: () => void; onAdd: (pattern: string) => void }) {
+  const [pattern, setPattern] = useState("");
+  const add = () => {
+    const p = pattern.trim();
+    if (p) onAdd(p);
+    setPattern("");
+  };
+  return (
+    <div className="stack small">
+      <p className="muted">
+        {chosen.length === 0
+          ? "Downloads fetch every file. Tick files or folders below, or add a pattern such as *Q4_K_M*, to fetch only those."
+          : `Downloads fetch only: ${chosen.join(", ")}.`}
+      </p>
+      <form
+        className="inline"
+        onSubmit={(e) => {
+          e.preventDefault();
+          add();
+        }}
+      >
+        <label>
+          <span className="visually-hidden">File pattern</span>
+          <input type="text" value={pattern} placeholder="*Q4_K_M*" onChange={(e) => setPattern(e.target.value)} />
+        </label>
+        <button type="submit" className="quiet" disabled={!pattern.trim()}>
+          Add pattern
+        </button>
+        {chosen.length > 0 && (
+          <button type="button" className="quiet" onClick={onClear}>
+            Fetch every file
+          </button>
+        )}
+      </form>
+    </div>
+  );
+}
+
+/** Which files new revisions of a followed repository fetch. */
+function FollowFilter({ filter, busy, onSave }: { filter: string[]; busy: boolean; onSave: (filter: string[]) => void }) {
+  const [text, setText] = useState(filter.join(", "));
+  const parsed = text
+    .split(/[,\n]/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return (
+    <form
+      className="inline small"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSave(parsed);
+      }}
+    >
+      <label>
+        Only files matching
+        <input type="text" value={text} placeholder="every file" onChange={(e) => setText(e.target.value)} />
+      </label>
+      <button type="submit" className="quiet" disabled={busy || parsed.join(",") === filter.join(",")}>
+        Save
+      </button>
+    </form>
   );
 }

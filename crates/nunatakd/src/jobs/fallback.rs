@@ -125,6 +125,7 @@ pub(crate) async fn layout(
             }
         }
     }
+    out.retain(|(engine_path, _)| target.selection.matches_engine_path(engine_path));
     if out.is_empty() {
         return Err(StepError::Fail("the torrent has no files to fetch".into()));
     }

@@ -14,7 +14,7 @@ use crate::storage::ledger;
 pub async fn held(pool: &SqlitePool) -> Result<Vec<HeldItem>, sqlx::Error> {
     let rows = sqlx::query(concat!(
         "SELECT p.torrent_id, pr.name, l.external_id, s.repo_id, v.name,
-                (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = t.id),
+                (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = t.id AND f.wanted = 1),
                 l.id IS NULL OR l.stale_count > 0 OR t.superseded_by IS NOT NULL,
                 EXISTS (SELECT 1 FROM job j WHERE j.torrent_id = t.id
                         AND j.state IN ('queued', 'running')),
@@ -84,7 +84,7 @@ pub enum RemoveError {
 pub async fn remove(state: &AppState, torrent_id: i64) -> Result<u64, RemoveError> {
     let row = sqlx::query(
         "SELECT p.engine_name, p.save_path, p.volume_id, v.path,
-                (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = p.torrent_id)
+                (SELECT coalesce(sum(f.size), 0) FROM torrent_file f WHERE f.torrent_id = p.torrent_id AND f.wanted = 1)
          FROM placement p JOIN volume v ON v.id = p.volume_id
          WHERE p.torrent_id = ?1 AND p.engine_state = 'seeding'
            AND NOT EXISTS (SELECT 1 FROM job j WHERE j.torrent_id = p.torrent_id

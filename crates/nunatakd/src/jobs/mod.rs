@@ -12,7 +12,9 @@ pub mod fallback;
 pub mod hash;
 pub mod hfadd;
 pub mod migrate;
+pub mod rolling;
 pub mod seeding;
+pub mod selection;
 
 use std::collections::HashSet;
 use std::sync::Mutex;

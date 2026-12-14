@@ -63,6 +63,8 @@ pub struct AppState {
     pub pressure: storage::pressure::Shared,
     /// Live changes to the running engine (listen port, hold, rate).
     pub engine_control: Option<engine::PortControl>,
+    /// High- and low-water marks, and whether rolling migration is on.
+    pub backpressure: storage::pressure::Settings,
 }
 
 impl AppState {
@@ -82,7 +84,13 @@ impl AppState {
             download_throttle: Arc::new(throttle::Throttle::default()),
             pressure: storage::pressure::shared(),
             engine_control: None,
+            backpressure: storage::pressure::Settings::default(),
         }
+    }
+
+    pub fn with_backpressure(mut self, settings: storage::pressure::Settings) -> Self {
+        self.backpressure = settings;
+        self
     }
 
     /// Reports VPN status from `status`.
@@ -279,6 +287,9 @@ async fn acquire(
             auth::error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
         Err(e @ AcquireError::Held) => auth::error(StatusCode::CONFLICT, e.to_string()),
+        Err(e @ AcquireError::BadSelection(_)) => {
+            auth::error(StatusCode::BAD_REQUEST, e.to_string())
+        }
         Err(e @ AcquireError::Details(_)) => auth::error(StatusCode::BAD_GATEWAY, e.to_string()),
         Err(AcquireError::Job(e)) => job_error(e),
     }

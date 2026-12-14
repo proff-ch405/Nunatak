@@ -128,6 +128,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("Pirate Face index: needs the torrent engine, which is turned off");
         }
     }
+    state = state.with_backpressure(file.backpressure);
     nunatakd::jobs::acquire::spawn_reconciler(&state);
     nunatakd::jobs::seeding::spawn(&state, file.engine.max_active_seeds);
     nunatakd::storage::pressure::spawn(&state, file.backpressure);

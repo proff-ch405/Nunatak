@@ -58,6 +58,7 @@ pub fn add_params(add: &AddTorrent) -> Result<bridge::AddParams, String> {
         file_priorities: add.file_priorities.clone(),
         seed_mode: add.seed_mode,
         paused: add.paused,
+        stop_at_metadata: add.stop_at_metadata,
         ..Default::default()
     };
     match &add.source {
@@ -113,6 +114,7 @@ fn file_info(f: &bridge::File) -> FileInfo {
         path: f.path.clone(),
         size: u64::try_from(f.size).unwrap_or(0),
         pad: f.pad,
+        done: u64::try_from(f.done).unwrap_or(0),
     }
 }
 
@@ -278,6 +280,19 @@ impl<W: Write> Server<W> {
                     .map_err(err)?;
                 Ok(Response::Done)
             }
+            Command::RenameFile {
+                torrent,
+                index,
+                path,
+            } => {
+                if path.is_empty() {
+                    return Err("path is empty".to_owned());
+                }
+                self.engine()?
+                    .rename_file(&torrent, index, &path)
+                    .map_err(err)?;
+                Ok(Response::Done)
+            }
             Command::Recheck { torrent } => {
                 self.engine()?.recheck_torrent(&torrent).map_err(err)?;
                 Ok(Response::Done)
@@ -366,6 +381,19 @@ impl<W: Write> Server<W> {
                     index: u32::try_from(a.index).unwrap_or(0),
                 },
                 AlertKind::Finished => Event::Finished { torrent },
+                AlertKind::FileRenamed => Event::FileRenamed {
+                    torrent,
+                    index: u32::try_from(a.index).unwrap_or(0),
+                    path: a.message,
+                },
+                AlertKind::FileRenameFailed => {
+                    tracing::warn!(torrent = %torrent, index = a.index, "cannot move a file: {}", a.message);
+                    Event::FileRenameFailed {
+                        torrent,
+                        index: u32::try_from(a.index).unwrap_or(0),
+                        message: a.message,
+                    }
+                }
                 AlertKind::Removed => {
                     if is_torrent_name(&torrent) {
                         let _ = std::fs::remove_file(self.resume_path(&torrent));
