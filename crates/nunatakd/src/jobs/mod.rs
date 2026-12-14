@@ -10,6 +10,7 @@ pub mod acquire;
 pub mod crossseed;
 pub mod fallback;
 pub mod hash;
+pub mod hfadd;
 pub mod migrate;
 pub mod seeding;
 
@@ -279,6 +280,7 @@ async fn drive_once(state: &AppState, id: i64) -> bool {
         let result = match kind.as_str() {
             acquire::KIND => acquire::step(state, id).await,
             migrate::KIND => migrate::step(state, id).await,
+            hfadd::KIND => hfadd::step(state, id).await,
             other => Err(StepError::Fail(format!("unknown job kind {other:?}"))),
         };
         match result {
@@ -312,6 +314,7 @@ async fn clean_up(state: &AppState, kind: &str, id: i64) {
     match kind {
         acquire::KIND => acquire::clean_up(state, id).await,
         migrate::KIND => migrate::clean_up(state, id).await,
+        hfadd::KIND => hfadd::clean_up(state, id).await,
         _ => {}
     }
 }

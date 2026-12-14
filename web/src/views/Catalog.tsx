@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { type Notice, intentWords, rowLabel, startDownload } from "../acquire";
+import { type Notice, type RepoLookup, addFromHuggingFace, intentWords, rowLabel, startDownload } from "../acquire";
 import { api, errorText } from "../api";
 import { bytes } from "../format";
 import type { CatalogPage, CatalogRow, Found, Provider } from "../types";
@@ -68,6 +68,27 @@ function Listings({ rows, onNotice }: { rows: CatalogRow[]; onNotice: (n: Notice
   );
 }
 
+/** Offers to fetch a repository from Hugging Face when no torrent will do. */
+function HuggingFace({ repo, onNotice }: { repo: RepoLookup; onNotice: (n: Notice) => void }) {
+  const [busy, setBusy] = useState(false);
+  const add = async () => {
+    setBusy(true);
+    onNotice(await addFromHuggingFace(repo));
+    setBusy(false);
+  };
+  return (
+    <p className="row-head">
+      <span className="muted">
+        Not listed, or want a different commit? Nunatak can download {repo.repo_id} from Hugging Face over HTTPS
+        and seed it as a torrent of its own.
+      </span>
+      <button type="button" className="small-button" disabled={busy} onClick={() => void add()}>
+        Download from Hugging Face
+      </button>
+    </p>
+  );
+}
+
 /** Finds what a pasted repository, URL, magnet link or hash matches. */
 function Add({ onNotice }: { onNotice: (n: Notice) => void }) {
   const [input, setInput] = useState("");
@@ -108,6 +129,9 @@ function Add({ onNotice }: { onNotice: (n: Notice) => void }) {
       {error && <p className="error">{error}</p>}
       {found && found.items.length > 0 && <Listings rows={found.items} onNotice={onNotice} />}
       {found?.note && <p className="muted">{found.note}</p>}
+      {found?.lookup.kind === "repository" && (
+        <HuggingFace repo={found.lookup as unknown as RepoLookup} onNotice={onNotice} />
+      )}
     </section>
   );
 }

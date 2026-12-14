@@ -515,3 +515,51 @@ async fn a_paused_session_transfers_nothing_until_resumed() {
     seeder.shutdown(Duration::from_secs(10)).await.unwrap();
     leecher.shutdown(Duration::from_secs(10)).await.unwrap();
 }
+
+#[tokio::test]
+async fn the_engine_makes_a_torrent_of_files_on_disk_and_seeds_it() {
+    let fx = fixture();
+    let dir = fx.root.join("seed");
+    let (engine, _) = start(&fx.root.join("state")).await;
+    let reply = engine
+        .request(Command::CreateTorrent {
+            path: dir.join("set").to_string_lossy().into_owned(),
+            piece_size: 0,
+        })
+        .await
+        .unwrap();
+    let Response::Created { torrent, metainfo } = reply else {
+        panic!("unexpected reply {reply:?}");
+    };
+    assert_eq!(torrent.len(), 64);
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(metainfo)
+        .unwrap();
+    let added = engine
+        .request(Command::Add(AddTorrent {
+            source: Source::metainfo(&bytes),
+            save_path: dir.to_string_lossy().into_owned(),
+            file_priorities: vec![],
+            seed_mode: false,
+            paused: false,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        added,
+        Response::Added {
+            torrent: torrent.clone()
+        }
+    );
+    wait_for_state(&engine, &torrent, &[TorrentState::Seeding]).await;
+
+    let missing = engine
+        .request(Command::CreateTorrent {
+            path: fx.root.join("nothing").to_string_lossy().into_owned(),
+            piece_size: 0,
+        })
+        .await;
+    assert!(missing.is_err());
+    engine.shutdown(Duration::from_secs(10)).await.unwrap();
+}

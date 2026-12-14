@@ -353,7 +353,11 @@ async fn reserve(
     .await?;
     let volume = match existing {
         Some(row) => row.get::<String, _>(0),
-        None => pick_and_reserve(state, id, size, &target.label).await?,
+        // The files are on disk already and counted as used space there.
+        None => match volume_with_files(state, target.hash()) {
+            Some(v) => v,
+            None => pick_and_reserve(state, id, size, &target.label).await?,
+        },
     };
     let spec = state
         .volumes
@@ -385,7 +389,7 @@ async fn reserve(
 }
 
 /// Reserves `size` on the download volume with the most room.
-async fn pick_and_reserve(
+pub(crate) async fn pick_and_reserve(
     state: &AppState,
     id: i64,
     size: u64,
@@ -451,6 +455,33 @@ async fn pick_and_reserve(
     )))
 }
 
+/// The stored `.torrent` when there is one, so the engine needs no peer
+/// for metadata (a torrent Nunatak made itself has none), else a magnet.
+async fn source(pool: &SqlitePool, target: &Target) -> Result<Source, StepError> {
+    let metainfo: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT metainfo FROM torrent WHERE id = ?1")
+            .bind(target.torrent_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    Ok(match metainfo {
+        Some(bytes) if !bytes.is_empty() => Source::metainfo(&bytes),
+        _ => Source::Magnet {
+            uri: target.magnet(),
+        },
+    })
+}
+
+/// A volume that already holds files in this torrent's folder, such as
+/// after a Hugging Face add made the torrent from them.
+fn volume_with_files(state: &AppState, hash: &str) -> Option<String> {
+    state.volumes.iter().find_map(|v| {
+        let dir = v.owned_dir().join("torrents").join(hash);
+        let mut entries = std::fs::read_dir(dir).ok()?;
+        entries.next().is_some().then(|| v.name.clone())
+    })
+}
+
 pub(crate) async fn placement(
     pool: &SqlitePool,
     torrent_id: i64,
@@ -480,9 +511,7 @@ async fn add(
     let name = state
         .torrents
         .add(AddTorrent {
-            source: Source::Magnet {
-                uri: target.magnet(),
-            },
+            source: source(&state.pool, target).await?,
             save_path: save_path.to_string_lossy().into_owned(),
             file_priorities: Vec::new(),
             seed_mode: progress.seed_mode,
@@ -892,12 +921,13 @@ pub async fn reconcile(state: &AppState) -> Result<(), String> {
             .any(|t| Some(&t.torrent) == engine_name.as_ref() || t.torrent == target.hash());
         if state_text.as_deref() == Some("seeding") && !present {
             let save_path: String = row.get(3);
+            let source = source(&state.pool, &target).await.map_err(|e| match e {
+                StepError::Retry(m) | StepError::Fail(m) => m,
+            })?;
             let name = state
                 .torrents
                 .add(AddTorrent {
-                    source: Source::Magnet {
-                        uri: target.magnet(),
-                    },
+                    source,
                     save_path,
                     file_priorities: Vec::new(),
                     seed_mode: true,

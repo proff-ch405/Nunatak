@@ -22,6 +22,8 @@ use tower::ServiceExt;
 
 const V2: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const V1: &str = "2222222222222222222222222222222222222222";
+/// The name the fake engine gives a torrent it made.
+const MADE: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 
 /// Files the fake swarm serves, by path inside the torrent.
 fn content() -> Vec<(String, Vec<u8>)> {
@@ -110,10 +112,10 @@ impl TorrentEngine for FakeEngine {
             }
             Ok(match command {
                 Command::Add(add) => {
-                    let Source::Magnet { uri } = add.source else {
-                        panic!("expected a magnet")
+                    let name = match add.source {
+                        Source::Magnet { uri } => name_from_magnet(&uri),
+                        Source::Metainfo { .. } => MADE.to_owned(),
                     };
-                    let name = name_from_magnet(&uri);
                     self.adds
                         .lock()
                         .unwrap()
@@ -201,6 +203,25 @@ impl TorrentEngine for FakeEngine {
                     // Like libtorrent's reset_save_path: nothing moves.
                     t.save_path = PathBuf::from(save_path);
                     Response::Done
+                }
+                Command::CreateTorrent { path, .. } => {
+                    use base64::Engine as _;
+                    assert!(std::path::Path::new(&path).join("weights.bin").exists());
+                    let name = std::path::Path::new(&path).file_name().unwrap();
+                    let name = name.to_string_lossy();
+                    let mut files = String::new();
+                    for (p, data) in &self.files {
+                        let p = p.split_once('/').unwrap().1;
+                        files += &format!("d6:lengthi{}e4:pathl{}:{p}ee", data.len(), p.len());
+                    }
+                    let info = format!(
+                        "d4:infod5:filesl{files}e4:name{}:{name}12:piece lengthi16384e6:pieces0:ee",
+                        name.len()
+                    );
+                    Response::Created {
+                        torrent: MADE.to_owned(),
+                        metainfo: base64::engine::general_purpose::STANDARD.encode(info),
+                    }
                 }
                 Command::Recheck { torrent } => {
                     // Like libtorrent: damaged pieces are fetched again.
@@ -1529,4 +1550,80 @@ async fn re_verification_finds_a_damaged_file_and_has_it_fetched_again() {
     std::fs::remove_dir_all(s.volume.path().join("nunatak")).unwrap();
     let r = nunatakd::scrub::run_once(&s.state, &all).await.unwrap();
     assert_eq!((r.checked, r.corrupt, r.skipped), (0, 0, 2), "{r:?}");
+}
+
+// Hugging Face add
+
+#[tokio::test]
+async fn a_hugging_face_repository_is_downloaded_made_into_a_torrent_and_seeded() {
+    use sha1::Digest as _;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let s = setup(1 << 30, content(), &listed_ok()).await;
+    let hf = hugging_face(&listed_ok(), 200).await;
+    let commit = "a".repeat(40);
+    Mock::given(method("GET"))
+        .and(path("/api/models/org/model/revision/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"sha": commit})))
+        .mount(&hf)
+        .await;
+    let config = b"{\"a\": 1}";
+    let mut git = sha1::Sha1::new();
+    git.update(format!("blob {}\0", config.len()).as_bytes());
+    git.update(config);
+    let oid: String = git.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Mock::given(method("GET"))
+        .and(path(format!("/api/models/org/model/tree/{commit}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"type": "file", "path": "config.json", "size": config.len(), "oid": oid},
+            {"type": "file", "path": "weights.bin", "size": 130, "oid": "b".repeat(40),
+             "lfs": {"oid": sha(&[7u8; 5000]), "size": 5000}},
+        ])))
+        .mount(&hf)
+        .await;
+    let state = with_fallback(s.state.clone(), &hf.uri());
+    // The fake engine only finds what is on disk.
+    *s.engine.stalled.lock().unwrap() = true;
+
+    let req: nunatakd::jobs::hfadd::HfAddRequest =
+        serde_json::from_value(serde_json::json!({"repo_id": "org/model"})).unwrap();
+    let job = nunatakd::jobs::hfadd::create(&state, &req).await.unwrap();
+    let job = settle(&state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    let handed = job.progress.unwrap()["acquire_job"].as_i64().unwrap();
+    let acquired = settle(&state, handed).await;
+    assert_eq!(acquired.state, "succeeded", "{:?}", acquired.error);
+    assert_eq!(acquired.progress.unwrap()["files_verified"], 2);
+
+    let weights = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(MADE)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(weights).unwrap(), vec![7u8; 5000]);
+    assert!(
+        !s.volume
+            .path()
+            .join("nunatak/incoming")
+            .join(job.id.to_string())
+            .exists()
+    );
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT count(*) FROM torrent WHERE metainfo IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(scalar(&state, "SELECT count(*) FROM reservation").await, 0);
+    let adds = s.engine.adds.lock().unwrap().clone();
+    assert_eq!(adds, vec![(MADE.to_owned(), false)]);
+
+    // The same commit again is refused.
+    assert!(matches!(
+        nunatakd::jobs::hfadd::create(&state, &req).await,
+        Err(nunatakd::jobs::hfadd::HfAddError::Held)
+    ));
 }

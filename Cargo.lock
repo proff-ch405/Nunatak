@@ -1377,6 +1377,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "base64 0.23.1",
  "getrandom 0.4.4",
  "http-body-util",
  "nunatak-engine-proto",
@@ -1385,6 +1386,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "sqlx",
  "tempfile",

@@ -128,18 +128,24 @@ struct Server<W: Write> {
     engine: Option<UniquePtr<Engine>>,
     last_update: Instant,
     last_save: Instant,
+    /// Replies from torrent creations running on their own threads.
+    created_tx: std::sync::mpsc::Sender<(u64, Result<Response, String>)>,
+    created_rx: Receiver<(u64, Result<Response, String>)>,
 }
 
 /// Runs until a `shutdown` request, or until `input` closes.
 pub fn run(state_dir: &Path, input: Receiver<String>, out: impl Write) -> io::Result<()> {
     let resume_dir = state_dir.join(RESUME_DIR);
     std::fs::create_dir_all(&resume_dir)?;
+    let (created_tx, created_rx) = std::sync::mpsc::channel();
     let mut server = Server {
         out,
         resume_dir,
         engine: None,
         last_update: Instant::now(),
         last_save: Instant::now(),
+        created_tx,
+        created_rx,
     };
     server.emit_event(Event::Ready {
         version: VERSION.to_owned(),
@@ -173,6 +179,13 @@ pub fn run(state_dir: &Path, input: Receiver<String>, out: impl Write) -> io::Re
             if request.command == Command::Shutdown {
                 return server.stop(Some(request.id));
             }
+            if let Command::CreateTorrent { path, piece_size } = request.command {
+                let tx = server.created_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send((request.id, create(&path, piece_size)));
+                });
+                continue;
+            }
             let result = server.handle(request.command);
             server.emit(&Message::Reply {
                 id: request.id,
@@ -180,6 +193,9 @@ pub fn run(state_dir: &Path, input: Receiver<String>, out: impl Write) -> io::Re
             })?;
         }
 
+        while let Ok((id, result)) = server.created_rx.try_recv() {
+            server.emit(&Message::Reply { id, result })?;
+        }
         let Some(engine) = server.engine.as_mut() else {
             continue;
         };
@@ -301,7 +317,9 @@ impl<W: Write> Server<W> {
                 self.last_save = Instant::now();
                 Ok(Response::Done)
             }
-            Command::Shutdown => unreachable!("handled by the loop"),
+            Command::Shutdown | Command::CreateTorrent { .. } => {
+                unreachable!("handled by the loop")
+            }
         }
     }
 
@@ -424,4 +442,21 @@ impl<W: Write> Server<W> {
         }
         Ok(())
     }
+}
+
+/// Builds a `.torrent` of `path` and names it as `Add` would.
+fn create(path: &str, piece_size: u32) -> Result<Response, String> {
+    use base64::Engine as _;
+    let err = |e: cxx::Exception| e.what().to_owned();
+    let piece_size = i32::try_from(piece_size).map_err(|_| "piece size too large".to_owned())?;
+    let metainfo = bridge::create_torrent(path, piece_size, &[]).map_err(err)?;
+    let params = bridge::AddParams {
+        metainfo: metainfo.clone(),
+        ..Default::default()
+    };
+    let torrent = bridge::source_id(&params).map_err(err)?;
+    Ok(Response::Created {
+        torrent,
+        metainfo: base64::engine::general_purpose::STANDARD.encode(metainfo),
+    })
 }

@@ -18,6 +18,26 @@ export async function startDownload(r: CatalogRow): Promise<Notice> {
   }
 }
 
+/** A repository as `/find` read it. */
+export interface RepoLookup {
+  repo_type: string | null;
+  repo_id: string;
+  revision: string | null;
+}
+
+/** Downloads a Hugging Face repository over HTTPS and seeds it as a new torrent. */
+export async function addFromHuggingFace(r: RepoLookup): Promise<Notice> {
+  try {
+    const job = await api<Job>("/snapshots", {
+      method: "POST",
+      body: { repo_type: r.repo_type ?? "model", repo_id: r.repo_id, revision: r.revision },
+    });
+    return { text: `Queued ${r.repo_id} from Hugging Face as job ${job.id}. Follow it under Jobs.`, error: false };
+  } catch (err) {
+    return { text: `${r.repo_id}: ${errorText(err)}`, error: true };
+  }
+}
+
 /** "pin", "follow", "manual" as words for people. */
 export function intentWords(intents: string[]): string {
   const names: Record<string, string> = { pin: "pinned", follow: "followed", manual: "added by hand" };

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -37,6 +37,7 @@ const DEFAULT_TREE_PAGE: usize = 200;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/snapshots", post(add_from_huggingface))
         .route("/snapshots/{id}", get(snapshot))
         .route("/snapshots/{id}/tree", get(tree))
         .route("/snapshots/{id}/pin", put(pin).delete(unpin))
@@ -50,6 +51,32 @@ pub fn routes() -> Router<AppState> {
                 .put(save_planner_settings)
                 .delete(reset_planner_settings),
         )
+}
+
+/// Adds a Hugging Face repository no provider lists: downloads it over
+/// HTTPS, makes a torrent of it and seeds it.
+async fn add_from_huggingface(
+    State(state): State<AppState>,
+    Json(req): Json<crate::jobs::hfadd::HfAddRequest>,
+) -> Response {
+    use crate::jobs::hfadd::{self, HfAddError};
+    use crate::providers::huggingface::HfError;
+    if !valid_repo_id(&req.repo_id) {
+        return error(StatusCode::BAD_REQUEST, "give a repository as owner/name");
+    }
+    match hfadd::create(&state, &req).await {
+        Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
+        Err(e @ HfAddError::Off) => error(StatusCode::CONFLICT, e.to_string()),
+        Err(e @ HfAddError::Held) => error(StatusCode::CONFLICT, e.to_string()),
+        Err(e @ HfAddError::Empty) => error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Err(e @ HfAddError::Hf(HfError::NotFound)) => error(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e @ HfAddError::Hf(HfError::Gated)) => error(StatusCode::FORBIDDEN, e.to_string()),
+        Err(e @ HfAddError::Hf(_)) => error(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(HfAddError::Job(crate::jobs::JobError::Busy)) => {
+            error(StatusCode::CONFLICT, "a job for it is already in progress")
+        }
+        Err(e) => internal("cannot add the repository", e),
+    }
 }
 
 fn internal(what: &str, e: impl std::fmt::Display) -> Response {

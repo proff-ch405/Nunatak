@@ -21,6 +21,9 @@ pub const BINARY: &str = "nunatak-engine";
 /// How long the engine gets to save resume data when the daemon stops.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+/// How long making a `.torrent` may take: hashing terabytes over a slow
+/// share takes hours.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(48 * 3600);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A run this long resets the restart backoff.
 const STABLE_RUN: Duration = Duration::from_secs(300);
@@ -241,6 +244,27 @@ impl dyn TorrentEngine {
         }
     }
 
+    /// Makes a `.torrent` of a folder on disk. Returns the name the engine
+    /// will give it and its bytes.
+    pub async fn create_torrent(&self, path: &str) -> Result<(String, Vec<u8>), EngineError> {
+        use base64::Engine as _;
+        match self
+            .request(Command::CreateTorrent {
+                path: path.to_owned(),
+                piece_size: 0,
+            })
+            .await?
+        {
+            Response::Created { torrent, metainfo } => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(metainfo)
+                    .map_err(|_| EngineError::Unexpected)?;
+                Ok((torrent, bytes))
+            }
+            _ => Err(EngineError::Unexpected),
+        }
+    }
+
     pub async fn status(&self) -> Result<Vec<TorrentStatus>, EngineError> {
         match self.request(Command::Status).await? {
             Response::Status { torrents } => Ok(torrents),
@@ -275,10 +299,18 @@ impl TorrentEngine for EngineHandle {
             let Some(engine) = engine else {
                 return Err(EngineError::Unavailable("not running".into()));
             };
-            engine.request(command).await.map_err(|e| match e {
-                ClientError::Engine(message) => EngineError::Refused(message),
-                other => EngineError::Unavailable(other.to_string()),
-            })
+            // Making a torrent reads every byte of its files.
+            let timeout = match command {
+                Command::CreateTorrent { .. } => CREATE_TIMEOUT,
+                _ => nunatak_engine_proto::client::REPLY_TIMEOUT,
+            };
+            engine
+                .request_with_timeout(command, timeout)
+                .await
+                .map_err(|e| match e {
+                    ClientError::Engine(message) => EngineError::Refused(message),
+                    other => EngineError::Unavailable(other.to_string()),
+                })
         })
     }
 }
