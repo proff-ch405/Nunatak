@@ -15,6 +15,10 @@
 //! Nunatak a token; Nunatak never accepts terms itself.
 
 use std::collections::HashMap;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -51,6 +55,36 @@ impl HfError {
             } => HfError::Gated,
             FetchError::Status { status: 404, .. } => HfError::NotFound,
             other => HfError::Fetch(other),
+        }
+    }
+}
+
+/// Environment variable holding a Hugging Face access token, for gated
+/// repositories. Optional. Hugging Face's own tools use the same name.
+pub const TOKEN_ENV: &str = "HF_TOKEN";
+
+/// The `[huggingface]` section of the config file.
+///
+/// ```toml
+/// [huggingface]               # optional; these are the defaults
+/// url = "https://huggingface.co"
+/// fallback = true             # fetch over HTTPS when a torrent stalls
+/// stall_minutes = 30          # no progress for this long counts as stalled
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub url: String,
+    pub fallback: bool,
+    pub stall_minutes: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_URL.to_owned(),
+            fallback: true,
+            stall_minutes: 30,
         }
     }
 }
@@ -98,6 +132,7 @@ fn api_kind(repo_type: RepoType) -> &'static str {
 #[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
+    download: reqwest::Client,
     base: Url,
     token: Option<String>,
 }
@@ -107,6 +142,7 @@ impl Client {
         let base = Url::parse(base_url).map_err(|e| format!("bad URL {base_url:?}: {e}"))?;
         Ok(Self {
             http: http::client().map_err(|e| e.to_string())?,
+            download: http::download_client().map_err(|e| e.to_string())?,
             base,
             token: None,
         })
@@ -244,6 +280,115 @@ impl Client {
             segs.extend(path.split('/'));
         }
         Ok(url)
+    }
+}
+
+impl Client {
+    /// Downloads `url` to `dest`, continuing after the bytes `dest` already
+    /// holds, and returns the SHA-256 of the whole file. `on_bytes` is
+    /// called with the file's length as it grows. The file is flushed to
+    /// disk before this returns.
+    pub async fn download(
+        &self,
+        url: Url,
+        dest: &Path,
+        size: u64,
+        mut on_bytes: impl FnMut(u64),
+    ) -> Result<String, DownloadError> {
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dest)
+            .await?;
+        let mut have = file.metadata().await?.len();
+        if have > size {
+            file.set_len(0).await?;
+            have = 0;
+        }
+        // Hash what is already there, then continue from its end.
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut read = 0;
+        while read < have {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            read += n as u64;
+        }
+        if have < size {
+            let mut req = self.download.get(url);
+            if let Some(t) = &self.token {
+                req = req.bearer_auth(t);
+            }
+            if have > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+            }
+            let mut resp = req.send().await.map_err(FetchError::from)?;
+            let status = resp.status();
+            match status.as_u16() {
+                206 => {}
+                200 => {
+                    // The server ignored the range: start again.
+                    if have > 0 {
+                        file.set_len(0).await?;
+                        hasher = Sha256::new();
+                        have = 0;
+                    }
+                }
+                401 | 403 => return Err(DownloadError::Hf(HfError::Gated)),
+                404 => return Err(DownloadError::Hf(HfError::NotFound)),
+                code => {
+                    return Err(DownloadError::Hf(HfError::Fetch(FetchError::Status {
+                        status: code,
+                        retry_after: None,
+                    })));
+                }
+            }
+            file.seek(std::io::SeekFrom::Start(have)).await?;
+            while let Some(chunk) = resp.chunk().await.map_err(FetchError::from)? {
+                if have + chunk.len() as u64 > size {
+                    return Err(DownloadError::TooLong { size });
+                }
+                file.write_all(&chunk).await?;
+                hasher.update(&chunk);
+                have += chunk.len() as u64;
+                on_bytes(have);
+            }
+        }
+        file.sync_all().await?;
+        if have != size {
+            return Err(DownloadError::Short { have, size });
+        }
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DownloadError {
+    #[error(transparent)]
+    Hf(#[from] HfError),
+    #[error("disk: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the server sent more than the expected {size} bytes")]
+    TooLong { size: u64 },
+    #[error("the transfer ended at {have} of {size} bytes")]
+    Short { have: u64, size: u64 },
+}
+
+impl From<FetchError> for DownloadError {
+    fn from(e: FetchError) -> Self {
+        DownloadError::Hf(HfError::Fetch(e))
     }
 }
 

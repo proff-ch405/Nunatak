@@ -7,6 +7,7 @@
 //! twice does no harm.
 
 pub mod acquire;
+pub mod fallback;
 pub mod hash;
 pub mod migrate;
 

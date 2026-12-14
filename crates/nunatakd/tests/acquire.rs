@@ -70,6 +70,12 @@ impl FakeEngine {
         }
     }
 
+    fn files_present(&self, save_path: &std::path::Path) -> bool {
+        self.files
+            .iter()
+            .all(|(path, data)| std::fs::read(save_path.join(path)).ok().as_ref() == Some(data))
+    }
+
     fn finish(&self) {
         *self.stalled.lock().unwrap() = false;
         let mut torrents = self.torrents.lock().unwrap();
@@ -111,7 +117,8 @@ impl TorrentEngine for FakeEngine {
                         .unwrap()
                         .push((name.clone(), add.seed_mode));
                     let save_path = PathBuf::from(&add.save_path);
-                    let complete = !*self.stalled.lock().unwrap();
+                    // Like a recheck: files already on disk count.
+                    let complete = !*self.stalled.lock().unwrap() || self.files_present(&save_path);
                     if complete {
                         self.write_files(&save_path);
                     }
@@ -923,4 +930,112 @@ async fn the_admin_can_remove_a_torrent() {
     assert_eq!(scalar(&s.state, "SELECT count(*) FROM intent").await, 0);
     let r = app.oneshot(delete()).await.unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT);
+}
+
+// HTTPS fallback
+
+async fn hugging_face(files: &[(&str, &[u8])], status: u16) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    for (p, data) in files {
+        Mock::given(method("GET"))
+            .and(path(format!("/org/model/resolve/{}/{p}", "a".repeat(40))))
+            .respond_with(ResponseTemplate::new(status).set_body_bytes(data.to_vec()))
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+fn with_fallback(state: AppState, url: &str) -> AppState {
+    state.with_http_fallback(jobs::fallback::Fallback {
+        client: nunatakd::providers::huggingface::Client::new(url).unwrap(),
+        stall: Duration::ZERO,
+    })
+}
+
+#[tokio::test]
+async fn a_stalled_torrent_is_fetched_from_hugging_face_and_seeded() {
+    let s = setup(1 << 30, content(), &listed_ok()).await;
+    let hf = hugging_face(&listed_ok(), 200).await;
+    let state = with_fallback(s.state.clone(), &hf.uri());
+    *s.engine.stalled.lock().unwrap() = true;
+    let id = acquire::create(&state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap()
+        .id;
+    let job = settle(&state, id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    let progress = job.progress.unwrap();
+    assert_eq!(progress["http"], true);
+    assert_eq!(progress["http_bytes"], 5008);
+    assert_eq!(progress["files_verified"], 2);
+    // Added twice: by magnet, then back in seed mode over the fetched files.
+    let adds = s.engine.adds.lock().unwrap().clone();
+    assert_eq!(adds, vec![(V2.to_owned(), false), (V2.to_owned(), true)]);
+    let weights = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(weights).unwrap(), vec![7u8; 5000]);
+    assert!(
+        !s.volume
+            .path()
+            .join("nunatak/incoming")
+            .join(id.to_string())
+            .exists()
+    );
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT count(*) FROM placement WHERE engine_state = 'seeding'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_gated_repository_fails_and_says_how_to_get_access() {
+    let s = setup(1 << 30, content(), &listed_ok()).await;
+    let hf = hugging_face(&listed_ok(), 403).await;
+    let state = with_fallback(s.state.clone(), &hf.uri());
+    *s.engine.stalled.lock().unwrap() = true;
+    let id = acquire::create(&state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap()
+        .id;
+    let job = settle(&state, id).await;
+    assert_eq!(job.state, "failed");
+    let error = job.error.unwrap();
+    assert!(error.contains("HF_TOKEN"), "{error}");
+    assert!(
+        !s.volume
+            .path()
+            .join("nunatak/incoming")
+            .join(id.to_string())
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn a_file_from_hugging_face_that_does_not_match_fails() {
+    let s = setup(1 << 30, content(), &listed_ok()).await;
+    let wrong: Vec<(&str, &[u8])> = vec![
+        ("config.json", b"{\"a\": 2}" as &[u8]),
+        ("weights.bin", &[7u8; 5000]),
+    ];
+    let hf = hugging_face(&wrong, 200).await;
+    let state = with_fallback(s.state.clone(), &hf.uri());
+    *s.engine.stalled.lock().unwrap() = true;
+    let id = acquire::create(&state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap()
+        .id;
+    let job = settle(&state, id).await;
+    assert_eq!(job.state, "failed");
+    assert!(job.error.unwrap().contains("SHA-256"));
 }

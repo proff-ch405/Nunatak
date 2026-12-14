@@ -45,6 +45,8 @@ pub struct AppState {
     pub torrents: Arc<dyn engine::TorrentEngine>,
     pub jobs: Arc<jobs::Runner>,
     pub planner: Arc<planner::Planner>,
+    /// Fetches stalled torrents' files from Hugging Face, when turned on.
+    pub http_fallback: Option<Arc<jobs::fallback::Fallback>>,
 }
 
 impl AppState {
@@ -58,7 +60,14 @@ impl AppState {
             torrents: Arc::new(engine::NoEngine),
             jobs: Arc::new(jobs::Runner::default()),
             planner: Arc::new(planner::Planner::default()),
+            http_fallback: None,
         }
+    }
+
+    /// Falls back to Hugging Face over HTTPS when a torrent stalls.
+    pub fn with_http_fallback(mut self, fallback: jobs::fallback::Fallback) -> Self {
+        self.http_fallback = Some(Arc::new(fallback));
+        self
     }
 
     /// Plans with `settings`.

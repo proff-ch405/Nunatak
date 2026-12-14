@@ -67,6 +67,8 @@ pub enum Stage {
     Reserve,
     Add,
     Download,
+    /// Fetching the files over HTTPS after the torrent stalled.
+    Http,
     Verify,
     Seed,
 }
@@ -87,6 +89,14 @@ pub struct Progress {
     /// Files with no published SHA-256. The engine still checked their
     /// pieces, but they could not be compared with the provider's hash.
     pub files_unverified: u64,
+    /// Seconds since 1970 when `bytes_done` last grew, for stall detection.
+    pub progress_at: Option<u64>,
+    /// The torrent stalled and the files were fetched over HTTPS.
+    pub http: bool,
+    pub http_bytes: u64,
+    /// Every file fetched over HTTPS matched its SHA-256, so the engine
+    /// can skip its own check when the torrent is added back.
+    pub seed_mode: bool,
 }
 
 /// Who asked for a download.
@@ -177,14 +187,21 @@ pub async fn create(
 }
 
 /// What a job needs to know about its torrent.
-struct Target {
-    torrent_id: i64,
-    size: Option<u64>,
-    infohash_v1: Option<String>,
-    infohash_v2: Option<String>,
-    magnet: Option<String>,
-    snapshot_id: Option<i64>,
-    label: String,
+#[derive(Default)]
+pub(crate) struct Target {
+    pub torrent_id: i64,
+    pub size: Option<u64>,
+    pub infohash_v1: Option<String>,
+    pub infohash_v2: Option<String>,
+    pub magnet: Option<String>,
+    pub snapshot_id: Option<i64>,
+    pub label: String,
+    pub repo_type: Option<String>,
+    pub repo_id: Option<String>,
+    pub revision: Option<String>,
+    /// Set when the listing covers only part of the snapshot.
+    pub subset: Option<String>,
+    pub torrent_name: Option<String>,
 }
 
 impl Target {
@@ -218,7 +235,8 @@ async fn load_target(pool: &SqlitePool, job_id: i64) -> Result<Target, StepError
         "SELECT t.id, l.size_bytes,
                 (SELECT sum(f.size) FROM snapshot_file f WHERE f.snapshot_id = l.snapshot_id),
                 t.infohash_v1, t.infohash_v2, t.magnet, l.snapshot_id,
-                coalesce(s.repo_id, t.name, t.infohash_v2, t.infohash_v1)
+                coalesce(s.repo_id, t.name, t.infohash_v2, t.infohash_v1),
+                s.repo_type, s.repo_id, s.revision, l.subset, t.name
          FROM job j
          JOIN torrent t ON t.id = j.torrent_id
          LEFT JOIN listing l ON l.id = t.listing_id
@@ -242,6 +260,11 @@ async fn load_target(pool: &SqlitePool, job_id: i64) -> Result<Target, StepError
         magnet: row.get(5),
         snapshot_id: row.get(6),
         label: row.get(7),
+        repo_type: row.get(8),
+        repo_id: row.get(9),
+        revision: row.get(10),
+        subset: row.get(11),
+        torrent_name: row.get(12),
     })
 }
 
@@ -270,13 +293,18 @@ pub(crate) async fn step(state: &AppState, id: i64) -> Result<Next, StepError> {
         Stage::Reserve => reserve(state, id, &target, &mut progress).await,
         Stage::Add => add(state, id, &target, &mut progress).await,
         Stage::Download => download(state, id, &mut progress).await,
+        Stage::Http => super::fallback::fetch(state, id, &target, &mut progress).await,
         Stage::Verify => verify(state, id, &target, &mut progress).await,
         Stage::Seed => Ok(Next::Done),
     }
 }
 
 /// Saves progress and moves on, or stops if the job was cancelled.
-async fn advance(state: &AppState, id: i64, progress: &Progress) -> Result<Next, StepError> {
+pub(crate) async fn advance(
+    state: &AppState,
+    id: i64,
+    progress: &Progress,
+) -> Result<Next, StepError> {
     if save_progress(&state.pool, id, progress).await? {
         Ok(Next::Continue)
     } else {
@@ -435,7 +463,7 @@ async fn add(
             },
             save_path: save_path.to_string_lossy().into_owned(),
             file_priorities: Vec::new(),
-            seed_mode: false,
+            seed_mode: progress.seed_mode,
             paused: false,
         })
         .await
@@ -476,6 +504,10 @@ async fn download(state: &AppState, id: i64, progress: &mut Progress) -> Result<
             status.total_wanted, progress.bytes_total
         )));
     }
+    let now = unix_now();
+    if status.total_wanted_done > progress.bytes_done || progress.progress_at.is_none() {
+        progress.progress_at = Some(now);
+    }
     progress.bytes_done = status.total_wanted_done;
     progress.download_rate = status.download_rate;
     progress.peers = status.peers;
@@ -487,24 +519,44 @@ async fn download(state: &AppState, id: i64, progress: &mut Progress) -> Result<
         progress.download_rate = 0;
         return advance(state, id, progress).await;
     }
+    if let Some(fallback) = &state.http_fallback
+        && !progress.http
+        && now.saturating_sub(progress.progress_at.unwrap_or(now)) >= fallback.stall.as_secs()
+    {
+        tracing::info!(
+            job = id,
+            bytes_done = progress.bytes_done,
+            peers = progress.peers,
+            "torrent stalled; fetching the files over HTTPS"
+        );
+        progress.stage = Stage::Http;
+        return advance(state, id, progress).await;
+    }
     if !save_progress(&state.pool, id, progress).await? {
         return Ok(Next::Wait);
     }
     Ok(Next::Wait)
 }
 
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// The catalog's record of a file: its repository path and expected hash.
-struct Expected {
-    path: String,
-    size: u64,
-    blob_id: Option<i64>,
-    sha256: Option<String>,
+pub(crate) struct Expected {
+    pub path: String,
+    pub size: u64,
+    pub blob_id: Option<i64>,
+    pub sha256: Option<String>,
 }
 
 /// Finds the snapshot file that an engine path holds. Multi-file torrents
 /// put files under a folder named after the torrent, so the path is tried
 /// with and without its first part.
-async fn expected_file(
+pub(crate) async fn expected_file(
     pool: &SqlitePool,
     snapshot_id: Option<i64>,
     engine_path: &str,
@@ -750,6 +802,12 @@ async fn try_clean_up(state: &AppState, job_id: i64) -> Result<(), sqlx::Error> 
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(job = job_id, "cannot delete {}: {e}", save_path.display()),
         }
+        let incoming = super::fallback::incoming_dir(&volume_path, job_id);
+        match tokio::fs::remove_dir_all(&incoming).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(job = job_id, "cannot delete {}: {e}", incoming.display()),
+        }
         // Replicas under the save path: rel_path between "<prefix>/" and
         // "<prefix>0" ('0' sorts right after '/').
         let prefix = relative(&volume_path, &save_path);
@@ -796,8 +854,7 @@ pub async fn reconcile(state: &AppState) -> Result<(), String> {
             infohash_v1: row.get(4),
             infohash_v2: row.get(5),
             magnet: row.get(6),
-            snapshot_id: None,
-            label: String::new(),
+            ..Target::default()
         };
         known.extend(engine_name.clone());
         known.extend(target.infohash_v1.clone());
@@ -946,8 +1003,7 @@ mod tests {
             infohash_v1: Some("a".repeat(40)),
             infohash_v2: Some("b".repeat(64)),
             magnet: None,
-            snapshot_id: None,
-            label: String::new(),
+            ..Target::default()
         };
         assert_eq!(
             t.magnet(),

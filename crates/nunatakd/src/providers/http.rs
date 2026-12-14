@@ -37,6 +37,16 @@ pub fn client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
+/// A client for large downloads: no limit on the whole transfer, but one
+/// that stalls for a minute is given up.
+pub fn download_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .user_agent(concat!("nunatak/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+}
+
 /// Sends `req` and reads at most `max` bytes of a successful answer.
 /// Returns the body and the response headers.
 pub async fn read(

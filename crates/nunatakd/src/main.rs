@@ -51,6 +51,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = AppState::new(pool, volumes)
         .with_auth(nunatakd::auth::Auth::new(config.cookie_secure))
         .with_planner(file.planner.clone());
+    if file.huggingface.fallback {
+        // Only needed for gated repositories whose terms the user accepted
+        // on Hugging Face. Never logged.
+        let token = std::env::var(nunatakd::providers::huggingface::TOKEN_ENV)
+            .ok()
+            .filter(|t| !t.is_empty());
+        let fallback = nunatakd::jobs::fallback::Fallback::new(&file.huggingface, token)?;
+        state = state.with_http_fallback(fallback);
+    }
     if let Some(code) = state.auth.prepare(&state.pool).await? {
         tracing::warn!(
             "no admin password is set; open the web UI and enter this setup code with a new password: {code}"
