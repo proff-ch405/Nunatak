@@ -32,6 +32,7 @@ const EVERY: Duration = Duration::from_secs(30);
 /// high_water_percent = 80
 /// low_water_percent = 60
 /// rolling = true
+/// copies_per_pair = 1
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -42,6 +43,9 @@ pub struct Settings {
     /// time, moving each to the archive as it completes. Off: such a
     /// torrent downloads straight onto an archive volume.
     pub rolling: bool,
+    /// Files copied at once from one volume to another. One suits most
+    /// storage; fast arrays may do better with two or more.
+    pub copies_per_pair: u8,
 }
 
 impl Default for Settings {
@@ -50,6 +54,7 @@ impl Default for Settings {
             high_water_percent: 80,
             low_water_percent: 60,
             rolling: true,
+            copies_per_pair: 1,
         }
     }
 }
@@ -61,6 +66,9 @@ impl Settings {
                 "[backpressure] needs low_water_percent below high_water_percent, at most 100"
                     .into(),
             );
+        }
+        if self.copies_per_pair == 0 {
+            return Err("[backpressure] copies_per_pair must be at least 1".into());
         }
         Ok(())
     }

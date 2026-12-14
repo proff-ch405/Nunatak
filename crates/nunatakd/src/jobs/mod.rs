@@ -18,8 +18,8 @@ pub mod seeding;
 pub mod selection;
 pub mod verify;
 
-use std::collections::HashSet;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -58,14 +58,27 @@ pub struct Runner {
     driving: Mutex<HashSet<i64>>,
     poll: Duration,
     pub(crate) hashers: Semaphore,
+    /// One gate per (from, to) volume pair, limiting copies between them.
+    pairs: Mutex<HashMap<(String, String), Arc<Semaphore>>>,
 }
 
 impl Runner {
+    /// The gate for copies from one volume to another, made on first use
+    /// with `per_pair` permits.
+    pub(crate) fn pair_gate(&self, from: &str, to: &str, per_pair: u8) -> Arc<Semaphore> {
+        let mut pairs = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
+        pairs
+            .entry((from.to_owned(), to.to_owned()))
+            .or_insert_with(|| Arc::new(Semaphore::new(usize::from(per_pair.max(1)))))
+            .clone()
+    }
+
     pub fn new(poll: Duration) -> Self {
         Self {
             driving: Mutex::new(HashSet::new()),
             poll,
             hashers: Semaphore::new(HASHERS),
+            pairs: Mutex::new(HashMap::new()),
         }
     }
 }

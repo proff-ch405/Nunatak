@@ -32,7 +32,9 @@ pub struct Fallback {
 impl Fallback {
     pub fn new(settings: &huggingface::Settings, token: Option<String>) -> Result<Self, String> {
         Ok(Self {
-            client: huggingface::Client::new(&settings.url)?.with_token(token),
+            client: huggingface::Client::new(&settings.url)?
+                .with_token(token)
+                .with_downloads_per_host(settings.downloads_per_host),
             stall: Duration::from_secs(settings.stall_minutes.max(1) * 60),
         })
     }

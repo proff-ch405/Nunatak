@@ -479,6 +479,19 @@ async fn copy(
         .fetch_optional(&state.pool)
         .await?;
         let zero_copy = progress.zero_copy;
+        let from = progress.from_volume.clone().unwrap_or_default();
+        let gate = state
+            .jobs
+            .pair_gate(&from, &to, state.backpressure.copies_per_pair);
+        let pair_permit = if zero_copy {
+            None
+        } else {
+            Some(
+                gate.acquire_owned()
+                    .await
+                    .map_err(|_| StepError::Retry("shutting down".into()))?,
+            )
+        };
         let started = std::time::Instant::now();
         let permit = state
             .jobs
@@ -518,6 +531,7 @@ async fn copy(
         .await
         .map_err(|e| StepError::Retry(format!("copy task failed: {e}")))?;
         drop(permit);
+        drop(pair_permit);
         let len = result.map_err(StepError::Fail)?;
         if !zero_copy {
             // Copy and read-back together: the rate the archive drains at.
