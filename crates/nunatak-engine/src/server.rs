@@ -102,6 +102,7 @@ pub fn torrent_status(s: &bridge::Status) -> TorrentStatus {
         swarm_seeds: known(s.swarm_seeds),
         swarm_peers: known(s.swarm_peers),
         error: (!s.error.is_empty()).then(|| s.error.clone()),
+        save_path: s.save_path.clone(),
     }
 }
 
@@ -249,6 +250,15 @@ impl<W: Write> Server<W> {
             }
             Command::Resume { torrent } => {
                 self.engine()?.resume_torrent(&torrent).map_err(err)?;
+                Ok(Response::Done)
+            }
+            Command::SetSavePath { torrent, save_path } => {
+                if save_path.is_empty() {
+                    return Err("save_path is empty".to_owned());
+                }
+                self.engine()?
+                    .set_save_path(&torrent, &save_path)
+                    .map_err(err)?;
                 Ok(Response::Done)
             }
             Command::Recheck { torrent } => {

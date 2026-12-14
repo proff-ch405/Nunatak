@@ -5,6 +5,7 @@ pub mod http;
 pub mod huggingface;
 pub mod openface;
 pub mod pirateface;
+pub mod pirateface_index;
 
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};

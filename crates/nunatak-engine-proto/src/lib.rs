@@ -63,6 +63,13 @@ pub enum Command {
         torrent: String,
         priorities: Vec<u8>,
     },
+    /// Points a torrent at a new folder without moving anything: the files
+    /// must already be there. Used after Nunatak has copied and verified
+    /// them itself. [`TorrentStatus::save_path`] shows when it took effect.
+    SetSavePath {
+        torrent: String,
+        save_path: String,
+    },
     /// Connects to a peer directly, without waiting for trackers or the DHT.
     ConnectPeer {
         torrent: String,
@@ -285,6 +292,9 @@ pub struct TorrentStatus {
     pub swarm_seeds: Option<u32>,
     pub swarm_peers: Option<u32>,
     pub error: Option<String>,
+    /// The folder the torrent's files are in.
+    #[serde(default)]
+    pub save_path: String,
 }
 
 #[cfg(test)]

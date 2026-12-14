@@ -57,7 +57,7 @@ a:focus-visible {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
-  max-width: 60rem;
+  max-width: 72rem;
   margin: 0 auto;
   padding: 0 clamp(1rem, 4vw, 2.5rem);
 }
@@ -70,6 +70,10 @@ a:focus-visible {
 .site-header {
   --lockup-height: 32px;
   padding: calc(var(--lockup-height) * 0.4 + 1rem) 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem 2rem;
 }
 
 .lockup img {
@@ -84,7 +88,8 @@ a:focus-visible {
 }
 
 h1,
-h2 {
+h2,
+h3 {
   font-family: var(--nk-font-display);
   font-weight: 600;
   line-height: 1.15;
@@ -157,4 +162,331 @@ h2 {
   border-top: 1px solid var(--card-border);
   color: var(--text-secondary);
   font-size: 0.875rem;
+}
+
+h3 {
+  font-size: 1rem;
+  margin-top: 1.5rem;
+}
+
+/* Admin UI. Values come from the brand tokens; see the note at the top. */
+
+.nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 1.25rem;
+  font-size: 0.9375rem;
+}
+
+.nav a {
+  text-decoration: none;
+  color: var(--text-secondary);
+  padding: 0.25rem 0;
+  border-bottom: 2px solid transparent;
+}
+
+.nav a[aria-current="page"] {
+  color: var(--text);
+  border-bottom-color: var(--nk-lichen);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
+  gap: 1.5rem;
+}
+
+.grid .card {
+  margin-top: 0;
+}
+
+.card.wide {
+  max-width: none;
+  grid-column: 1 / -1;
+}
+
+.card.narrow {
+  max-width: 26rem;
+}
+
+.muted {
+  color: var(--text-secondary);
+}
+
+.small {
+  font-size: 0.875rem;
+}
+
+.block {
+  display: block;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.repo {
+  overflow-wrap: anywhere;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin: 0 0 1rem;
+}
+
+.grow {
+  flex: 1;
+  margin: 0;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.inline > label {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+input,
+select,
+button {
+  font: inherit;
+  color: inherit;
+}
+
+input,
+select {
+  background: var(--page-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  padding: 0.45rem 0.65rem;
+  min-width: 0;
+}
+
+input[type="search"] {
+  flex: 1;
+  min-width: 14rem;
+}
+
+button {
+  background: var(--text);
+  color: var(--page-bg);
+  border: 1px solid var(--text);
+  border-radius: 8px;
+  padding: 0.45rem 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button.quiet,
+.pager button {
+  background: transparent;
+  color: var(--text);
+  border-color: var(--card-border);
+}
+
+.small-button {
+  padding: 0.2rem 0.6rem;
+  font-size: 0.875rem;
+}
+
+.link-button {
+  font-size: inherit;
+  line-height: inherit;
+  background: none;
+  border: none;
+  padding: 0.25rem 0;
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+input:focus-visible,
+select:focus-visible,
+button:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--nk-lichen);
+  outline-offset: 2px;
+}
+
+.error,
+.notice {
+  border: 1px solid var(--card-border);
+  border-left: 3px solid var(--text);
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  margin: 0.75rem 0;
+}
+
+.error::before {
+  content: "Error: ";
+  font-weight: 600;
+}
+
+.error.small {
+  padding: 0.3rem 0.6rem;
+  margin: 0.4rem 0 0;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9375rem;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid var(--card-border);
+  vertical-align: top;
+}
+
+th {
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+}
+
+th.num,
+td.num {
+  text-align: right;
+}
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.rows > li {
+  padding: 0.9rem 0;
+  border-bottom: 1px solid var(--card-border);
+}
+
+.row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem 0.9rem;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.rows p {
+  margin: 0.35rem 0 0;
+}
+
+/* Rime track; the fill uses the text color, so it works in both modes. */
+.meter {
+  display: flex;
+  height: 0.5rem;
+  margin-top: 0.5rem;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--nk-rime);
+}
+
+.meter-used {
+  background: var(--text);
+}
+
+.meter-reserved {
+  background: repeating-linear-gradient(135deg, var(--text) 0 3px, transparent 3px 6px);
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 1rem;
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--text-secondary);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.detail {
+  margin-top: 0.75rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--card-border);
+  border-radius: var(--nk-radius-tile);
+}
+
+.files {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0 0;
+  max-height: 20rem;
+  overflow: auto;
+  font-size: 0.875rem;
+}
+
+.files li {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.15rem 0;
+}
+
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.875em;
+}
+
+.copy {
+  display: block;
+  padding: 0.5rem 0.65rem;
+  margin: 0.5rem 0;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

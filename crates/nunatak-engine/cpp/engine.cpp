@@ -135,6 +135,7 @@ Status to_status(const lt::torrent_status& st, const std::string& name) {
   s.swarm_seeds = st.num_complete;
   s.swarm_peers = st.num_incomplete;
   s.error = rust::String(st.errc ? st.errc.message() : std::string());
+  s.save_path = rust::String(st.save_path);
   return s;
 }
 
@@ -258,6 +259,11 @@ void Engine::set_file_priorities(rust::Str torrent, rust::Slice<const std::uint8
   find(torrent).prioritize_files(prio);
 }
 
+void Engine::set_save_path(rust::Str torrent, rust::Str save_path) {
+  // reset_save_path only records the new folder; the files are already there.
+  find(torrent).move_storage(std::string(save_path), lt::move_flags_t::reset_save_path);
+}
+
 void Engine::connect_peer(rust::Str torrent, rust::Str ip, std::uint16_t port) {
   const lt::address addr = lt::make_address(std::string(ip));
   find(torrent).connect_peer(lt::tcp::endpoint(addr, port));
@@ -348,6 +354,9 @@ void Engine::pop_alerts(rust::Vec<Alert>& alerts, rust::Vec<Status>& statuses) {
       alerts.push_back(
           make_alert(AlertKind::TorrentError, name_of(e->handle.info_hashes()), e->message()));
     } else if (auto* e = lt::alert_cast<lt::file_error_alert>(a)) {
+      alerts.push_back(
+          make_alert(AlertKind::TorrentError, name_of(e->handle.info_hashes()), e->message()));
+    } else if (auto* e = lt::alert_cast<lt::storage_moved_failed_alert>(a)) {
       alerts.push_back(
           make_alert(AlertKind::TorrentError, name_of(e->handle.info_hashes()), e->message()));
     } else if (auto* r = lt::alert_cast<lt::save_resume_data_alert>(a)) {

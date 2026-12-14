@@ -54,6 +54,7 @@ export default defineConfig({
     proxy: {
       "/healthz": "http://127.0.0.1:8080",
       "/api": "http://127.0.0.1:8080",
+      "/dl": "http://127.0.0.1:8080",
     },
   },
   build: {

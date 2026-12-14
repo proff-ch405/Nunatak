@@ -51,6 +51,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = AppState::new(pool, volumes)
         .with_auth(nunatakd::auth::Auth::new(config.cookie_secure))
         .with_planner(file.planner.clone());
+    if file.huggingface.fallback {
+        // Only needed for gated repositories whose terms the user accepted
+        // on Hugging Face. Never logged.
+        let token = std::env::var(nunatakd::providers::huggingface::TOKEN_ENV)
+            .ok()
+            .filter(|t| !t.is_empty());
+        let fallback = nunatakd::jobs::fallback::Fallback::new(&file.huggingface, token)?;
+        state = state.with_http_fallback(fallback);
+    }
     if let Some(code) = state.auth.prepare(&state.pool).await? {
         tracing::warn!(
             "no admin password is set; open the web UI and enter this setup code with a new password: {code}"
@@ -67,6 +76,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("the torrent engine is turned off in the config file");
         None
     };
+    if let Some(url) = &file.vpn.gluetun_url {
+        let client = nunatakd::vpn::Client::from_env(url)?;
+        let (tx, rx) = tokio::sync::watch::channel(nunatakd::vpn::Status {
+            configured: true,
+            ..Default::default()
+        });
+        state = state.with_vpn(rx);
+        tokio::spawn(nunatakd::vpn::run(
+            file.vpn.clone(),
+            client,
+            tx,
+            engine.as_ref().map(|e| e.port_control()),
+        ));
+    }
     if file.openface.enabled {
         tokio::spawn(nunatakd::providers::openface::run(
             state.pool.clone(),
@@ -82,6 +105,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ));
     } else {
         tracing::info!("Pirate Face sync is turned off in the config file");
+    }
+    if file.pirateface.enabled {
+        match nunatakd::providers::pirateface::Client::new(&file.pirateface.url) {
+            Ok(client) => state = state.with_pirateface(client),
+            Err(e) => tracing::error!("Pirate Face: {e}"),
+        }
+        if file.pirateface.index && engine.is_some() {
+            tokio::spawn(nunatakd::providers::pirateface_index::run(
+                state.clone(),
+                file.pirateface.clone(),
+                config.data_dir.clone(),
+            ));
+        } else if file.pirateface.index {
+            tracing::info!("Pirate Face index: needs the torrent engine, which is turned off");
+        }
     }
     nunatakd::jobs::acquire::spawn_reconciler(&state);
     tokio::spawn({

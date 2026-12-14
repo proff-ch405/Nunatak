@@ -4,11 +4,13 @@ pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod db;
+pub mod downloads;
 pub mod engine;
 pub mod jobs;
 pub mod planner;
 pub mod providers;
 pub mod storage;
+pub mod vpn;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -45,6 +47,11 @@ pub struct AppState {
     pub torrents: Arc<dyn engine::TorrentEngine>,
     pub jobs: Arc<jobs::Runner>,
     pub planner: Arc<planner::Planner>,
+    /// Fetches stalled torrents' files from Hugging Face, when turned on.
+    pub http_fallback: Option<Arc<jobs::fallback::Fallback>>,
+    /// Fetches details of Pirate Face listings on demand.
+    pub pirateface: Option<Arc<providers::pirateface::Client>>,
+    pub vpn: watch::Receiver<vpn::Status>,
 }
 
 impl AppState {
@@ -58,7 +65,28 @@ impl AppState {
             torrents: Arc::new(engine::NoEngine),
             jobs: Arc::new(jobs::Runner::default()),
             planner: Arc::new(planner::Planner::default()),
+            http_fallback: None,
+            pirateface: None,
+            vpn: watch::channel(vpn::Status::default()).1,
         }
+    }
+
+    /// Reports VPN status from `status`.
+    pub fn with_vpn(mut self, status: watch::Receiver<vpn::Status>) -> Self {
+        self.vpn = status;
+        self
+    }
+
+    /// Fetches Pirate Face details on demand with `client`.
+    pub fn with_pirateface(mut self, client: providers::pirateface::Client) -> Self {
+        self.pirateface = Some(Arc::new(client));
+        self
+    }
+
+    /// Falls back to Hugging Face over HTTPS when a torrent stalls.
+    pub fn with_http_fallback(mut self, fallback: jobs::fallback::Fallback) -> Self {
+        self.http_fallback = Some(Arc::new(fallback));
+        self
     }
 
     /// Plans with `settings`.
@@ -224,7 +252,39 @@ async fn acquire(
             auth::error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
         Err(e @ AcquireError::Held) => auth::error(StatusCode::CONFLICT, e.to_string()),
+        Err(e @ AcquireError::Details(_)) => auth::error(StatusCode::BAD_GATEWAY, e.to_string()),
         Err(AcquireError::Job(e)) => job_error(e),
+    }
+}
+
+async fn remove_torrent(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Response {
+    use planner::cleanup::RemoveError;
+    // The admin removed it, so it no longer counts as kept by hand.
+    let unmark = sqlx::query(
+        "DELETE FROM intent WHERE kind = 'manual' AND snapshot_id =
+             (SELECT l.snapshot_id FROM torrent t JOIN listing l ON l.id = t.listing_id
+              WHERE t.id = ?1)",
+    )
+    .bind(id);
+    match planner::cleanup::remove(&state, id).await {
+        Ok(bytes) => {
+            if let Err(e) = unmark.execute(&state.pool).await {
+                tracing::warn!(torrent = id, "cannot clear the manual mark: {e}");
+            }
+            let _ = jobs::audit(
+                &state.pool,
+                "torrent.remove",
+                &format!("torrent/{id}"),
+                serde_json::json!({ "bytes": bytes, "by": "admin" }),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e @ RemoveError::NotRemovable(_)) => auth::error(StatusCode::CONFLICT, e.to_string()),
+        Err(e) => {
+            tracing::error!("cannot remove torrent {id}: {e}");
+            auth::error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
     }
 }
 
@@ -254,6 +314,10 @@ async fn list_torrents(State(state): State<AppState>) -> Response {
             auth::error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read torrents")
         }
     }
+}
+
+async fn get_vpn(State(state): State<AppState>) -> Json<vpn::Status> {
+    Json(state.vpn.borrow().clone())
 }
 
 async fn get_engine(State(state): State<AppState>) -> Json<engine::Status> {
@@ -331,13 +395,17 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/providers", get(get_providers))
         .route("/catalog", get(get_catalog))
         .route("/engine", get(get_engine))
+        .route("/vpn", get(get_vpn))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
+        .route("/torrents/{id}", axum::routing::delete(remove_torrent))
+        .route("/torrents/{id}/files", get(downloads::torrent_files))
         .route("/plan", get(get_plan).post(run_plan))
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/retry", post(retry_job))
+        .nest("/downloads", downloads::admin_routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,
@@ -347,6 +415,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/api/v1", api)
+        .nest("/dl", downloads::public_routes())
         .with_state(state)
         .fallback_service(static_files)
         .layer(TraceLayer::new_for_http())

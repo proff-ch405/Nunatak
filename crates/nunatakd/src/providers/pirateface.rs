@@ -8,8 +8,8 @@
 //!
 //! The feed lists only the newest torrents that need seeders, so it is not a
 //! full catalog and nothing is marked stale from it. The full catalog is
-//! published as a torrent (`pirateface/magnet-index`), which needs the
-//! torrent engine; reading it comes later.
+//! published as a torrent (`pirateface/magnet-index`), read by
+//! `pirateface_index`.
 //!
 //! Pirate Face's web seeds redirect to Hugging Face links that expire after
 //! an hour, so they are dropped. Files missing from the swarm are fetched
@@ -112,7 +112,7 @@ pub fn parse_magnet(uri: &str) -> Option<Magnet> {
 
 /// The commit in a Pirate Face web seed URL:
 /// `.../api/ws/<owner>/<name>/<commit>/`.
-fn revision_from_webseed(ws: &str, repo: &str) -> Option<String> {
+pub(crate) fn revision_from_webseed(ws: &str, repo: &str) -> Option<String> {
     let url = Url::parse(ws).ok()?;
     let path = url.path();
     let rest = path.split_once("/api/ws/")?.1.strip_prefix(repo)?;
@@ -284,7 +284,7 @@ impl Client {
         parse_feed(&text).map_err(SyncError::Feed)
     }
 
-    async fn detail(&self, repo: &str, quant: Option<&str>) -> Result<Detail, ItemError> {
+    pub async fn detail(&self, repo: &str, quant: Option<&str>) -> Result<Detail, ItemError> {
         let mut url = self.url("/api/torrents");
         url.query_pairs_mut().append_pair("repo", repo);
         if let Some(q) = quant {
@@ -495,7 +495,18 @@ pub async fn sync_once(
         let Some(id) = item.external_id() else {
             continue;
         };
-        if store::update_swarm(pool, provider_id, id, item.seeders, None).await? {
+        let ready: Option<bool> = sqlx::query_scalar(
+            "SELECT ready FROM listing WHERE provider_id = ?1 AND external_id = ?2",
+        )
+        .bind(provider_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(store::StoreError::from)?;
+        // Listings the magnet index added still need their details.
+        if ready == Some(true)
+            && store::update_swarm(pool, provider_id, id, item.seeders, None).await?
+        {
             stats.updated += 1;
             continue;
         }
@@ -527,6 +538,9 @@ pub struct Settings {
     /// Hours between feed checks. At least 6, the cadence Pirate Face asks
     /// tools to keep.
     pub interval_hours: u64,
+    /// Download and seed the magnet-index torrent, Pirate Face's full
+    /// catalog. Needs the torrent engine.
+    pub index: bool,
 }
 
 impl Default for Settings {
@@ -535,6 +549,7 @@ impl Default for Settings {
             enabled: true,
             url: DEFAULT_URL.into(),
             interval_hours: 6,
+            index: true,
         }
     }
 }

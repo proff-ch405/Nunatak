@@ -70,6 +70,12 @@ impl FakeEngine {
         }
     }
 
+    fn files_present(&self, save_path: &std::path::Path) -> bool {
+        self.files
+            .iter()
+            .all(|(path, data)| std::fs::read(save_path.join(path)).ok().as_ref() == Some(data))
+    }
+
     fn finish(&self) {
         *self.stalled.lock().unwrap() = false;
         let mut torrents = self.torrents.lock().unwrap();
@@ -87,6 +93,7 @@ impl FakeEngine {
 }
 
 fn name_from_magnet(uri: &str) -> String {
+    let uri = &uri.replace("%3A", ":").replace("%3a", ":");
     if let Some(i) = uri.find("urn:btmh:1220") {
         return uri[i + 13..i + 13 + 64].to_owned();
     }
@@ -111,7 +118,8 @@ impl TorrentEngine for FakeEngine {
                         .unwrap()
                         .push((name.clone(), add.seed_mode));
                     let save_path = PathBuf::from(&add.save_path);
-                    let complete = !*self.stalled.lock().unwrap();
+                    // Like a recheck: files already on disk count.
+                    let complete = !*self.stalled.lock().unwrap() || self.files_present(&save_path);
                     if complete {
                         self.write_files(&save_path);
                     }
@@ -180,9 +188,19 @@ impl TorrentEngine for FakeEngine {
                             swarm_seeds: None,
                             swarm_peers: None,
                             error: None,
+                            save_path: t.save_path.to_string_lossy().into_owned(),
                         })
                         .collect(),
                 },
+                Command::SetSavePath { torrent, save_path } => {
+                    let mut torrents = self.torrents.lock().unwrap();
+                    let t = torrents
+                        .get_mut(&torrent)
+                        .ok_or_else(|| EngineError::Refused("no such torrent".into()))?;
+                    // Like libtorrent's reset_save_path: nothing moves.
+                    t.save_path = PathBuf::from(save_path);
+                    Response::Done
+                }
                 other => panic!("unexpected command {other:?}"),
             })
         })();
@@ -194,18 +212,42 @@ struct Setup {
     state: AppState,
     engine: Arc<FakeEngine>,
     volume: tempfile::TempDir,
+    /// An archive volume, in the two-volume setups.
+    archive: Option<tempfile::TempDir>,
 }
 
 /// One volume with both roles, and one Pirate Face listing whose files are
 /// `listed` (path inside the repository, data the provider hashed).
 async fn setup(budget: u64, served: Vec<(String, Vec<u8>)>, listed: &[(&str, &[u8])]) -> Setup {
+    setup_with(budget, None, served, listed).await
+}
+
+/// With `archive_budget`, the first volume only downloads and a second
+/// volume, "bulk", is the archive.
+async fn setup_with(
+    budget: u64,
+    archive_budget: Option<u64>,
+    served: Vec<(String, Vec<u8>)>,
+    listed: &[(&str, &[u8])],
+) -> Setup {
     let volume = tempfile::tempdir().unwrap();
-    let specs = vec![VolumeSpec {
+    let mut specs = vec![VolumeSpec {
         name: "main".into(),
         path: volume.path().to_path_buf(),
         roles: vec![Role::Download, Role::Archive],
         budget,
     }];
+    let archive = archive_budget.map(|b| {
+        let dir = tempfile::tempdir().unwrap();
+        specs[0].roles = vec![Role::Download];
+        specs.push(VolumeSpec {
+            name: "bulk".into(),
+            path: dir.path().to_path_buf(),
+            roles: vec![Role::Archive],
+            budget: b,
+        });
+        dir
+    });
     let pool = db::open_in_memory().await.unwrap();
     nunatakd::storage::ledger::sync_volumes(&pool, &specs)
         .await
@@ -263,6 +305,7 @@ async fn setup(budget: u64, served: Vec<(String, Vec<u8>)>, listed: &[(&str, &[u
         state,
         engine,
         volume,
+        archive,
     }
 }
 
@@ -436,7 +479,7 @@ async fn a_torrent_larger_than_the_budget_is_refused() {
         .unwrap();
     let job = settle(&s.state, job.id).await;
     assert_eq!(job.state, "failed");
-    assert!(job.error.unwrap().contains("no download volume has room"));
+    assert!(job.error.unwrap().contains("no volume has room"));
     assert!(s.engine.adds.lock().unwrap().is_empty());
 }
 
@@ -615,4 +658,715 @@ async fn http_api() {
     );
     let r = call("GET", "/api/v1/jobs/9999", None, false).await.unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+/// Pretends the two volumes are different filesystems, so data is copied.
+async fn no_hardlinks(state: &AppState) {
+    let mut probe = state.probe.write().await;
+    for pair in &mut probe.as_mut().unwrap().pairs {
+        pair.hardlink = false;
+        pair.rename = false;
+    }
+}
+
+async fn migration(state: &AppState) -> jobs::Job {
+    for _ in 0..500 {
+        let list = jobs::list(&state.pool, &Default::default()).await.unwrap();
+        if let Some(job) = list.into_iter().find(|j| j.kind == "migrate") {
+            return settle(state, job.id).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no migration was queued");
+}
+
+async fn check_moved(s: &Setup) {
+    let archive = s.archive.as_ref().unwrap().path();
+    let moved = archive
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(&moved).unwrap(), vec![7u8; 5000]);
+    assert!(
+        !s.volume.path().join("nunatak/torrents").join(V2).exists(),
+        "the download copy is gone"
+    );
+    assert!(
+        !archive
+            .join("nunatak/torrents")
+            .join(format!("{V2}.partial"))
+            .exists()
+    );
+    // The engine reads from the archive now.
+    let held = acquire::held(&s.state).await.unwrap();
+    assert_eq!(held[0].volume, "bulk");
+    assert_eq!(
+        held[0].engine.as_ref().unwrap().save_path,
+        archive.join("nunatak/torrents").join(V2).to_string_lossy()
+    );
+    let replicas: Vec<(String, String)> =
+        sqlx::query_as("SELECT v.name, r.state FROM replica r JOIN volume v ON v.id = r.volume_id")
+            .fetch_all(&s.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        replicas,
+        vec![
+            ("bulk".into(), "verified".into()),
+            ("bulk".into(), "verified".into())
+        ]
+    );
+    let used: Vec<(String, i64)> =
+        sqlx::query_as("SELECT name, used_bytes FROM volume ORDER BY name")
+            .fetch_all(&s.state.pool)
+            .await
+            .unwrap();
+    assert!(used[0].1 >= 5008, "bulk counts the data: {used:?}");
+    assert_eq!(
+        scalar(&s.state, "SELECT count(*) FROM reservation").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn moves_to_the_archive_with_hardlinks_on_one_filesystem() {
+    let s = setup_with(1_000_000, Some(1_000_000), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let moved = migration(&s.state).await;
+    assert_eq!(moved.state, "succeeded", "{moved:?}");
+    let progress = moved.progress.unwrap();
+    assert_eq!(progress["zero_copy"], true);
+    assert_eq!(progress["files_done"], 2);
+    check_moved(&s).await;
+}
+
+#[tokio::test]
+async fn copies_verifies_and_moves_across_filesystems() {
+    let s = setup_with(1_000_000, Some(1_000_000), content(), &listed_ok()).await;
+    no_hardlinks(&s.state).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let moved = migration(&s.state).await;
+    assert_eq!(moved.state, "succeeded", "{moved:?}");
+    assert_eq!(moved.progress.unwrap()["zero_copy"], false);
+    check_moved(&s).await;
+}
+
+#[tokio::test]
+async fn a_bad_copy_fails_and_the_original_keeps_seeding() {
+    // A full archive holds the migration back while the test changes the
+    // catalog's hash for weights.bin, so the read-back check cannot match.
+    let s = setup_with(1_000_000, Some(100), content(), &listed_ok()).await;
+    no_hardlinks(&s.state).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    sqlx::query("UPDATE blob SET sha256 = ?1 WHERE size = 5000")
+        .bind("0".repeat(64))
+        .execute(&s.state.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE volume SET budget_bytes = 1000000 WHERE name = 'bulk'")
+        .execute(&s.state.pool)
+        .await
+        .unwrap();
+    let moved = migration(&s.state).await;
+    assert_eq!(moved.state, "failed", "{moved:?}");
+    assert!(moved.error.unwrap().contains("does not match"));
+    let held = acquire::held(&s.state).await.unwrap();
+    assert_eq!(held[0].volume, "main", "still where it was");
+    assert!(
+        s.volume
+            .path()
+            .join("nunatak/torrents")
+            .join(V2)
+            .join("model/weights.bin")
+            .exists()
+    );
+    let archive = s.archive.as_ref().unwrap().path();
+    assert!(
+        !archive
+            .join("nunatak/torrents")
+            .join(format!("{V2}.partial"))
+            .exists()
+    );
+    assert_eq!(
+        scalar(&s.state, "SELECT count(*) FROM reservation").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_full_archive_leaves_the_torrent_seeding_and_waits() {
+    let s = setup_with(1_000_000, Some(100), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let list = jobs::list(&s.state.pool, &Default::default())
+        .await
+        .unwrap();
+    let moving = list.iter().find(|j| j.kind == "migrate").unwrap();
+    assert_eq!(moving.state, "running");
+    assert!(
+        moving
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("no archive volume has room")
+    );
+    assert_eq!(acquire::held(&s.state).await.unwrap()[0].volume, "main");
+}
+
+#[tokio::test]
+async fn a_torrent_larger_than_the_download_volume_goes_straight_to_the_archive() {
+    let s = setup_with(1000, Some(1_000_000), content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{job:?}");
+    assert_eq!(job.progress.unwrap()["volume"], "bulk");
+    assert_eq!(acquire::held(&s.state).await.unwrap()[0].volume, "bulk");
+    // Already on the archive: nothing to move.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        scalar(&s.state, "SELECT count(*) FROM job WHERE kind = 'migrate'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn the_planner_removes_planned_downloads_when_over_budget_but_not_manual_ones() {
+    use nunatakd::planner::{self, Mode, Settings};
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let state = s.state.clone().with_planner(Settings {
+        mode: Mode::On,
+        protected_max_tier: None,
+        ..Settings::default()
+    });
+    // Planned, not manual.
+    let job = acquire::create(&state, &request(), acquire::Origin::Planner)
+        .await
+        .unwrap();
+    assert_eq!(settle(&state, job.id).await.state, "succeeded");
+    let dir = s.volume.path().join("nunatak/torrents").join(V2);
+    assert!(dir.exists());
+
+    // The budget shrinks below what is held.
+    sqlx::query("UPDATE volume SET budget_bytes = 4000")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let report = planner::run_once(&state).await.unwrap();
+    let removals: Vec<_> = report
+        .actions
+        .iter()
+        .filter(|a| a.kind == "remove")
+        .collect();
+    assert_eq!(removals.len(), 1, "{report:#?}");
+    assert!(removals[0].done, "{:?}", removals[0].error);
+    assert_eq!(removals[0].reason, Some("over_budget"));
+    assert!(!dir.exists(), "files deleted");
+    assert_eq!(scalar(&state, "SELECT count(*) FROM placement").await, 0);
+    assert_eq!(scalar(&state, "SELECT count(*) FROM replica").await, 0);
+    assert_eq!(scalar(&state, "SELECT used_bytes FROM volume").await, 0);
+    assert!(s.engine.torrents.lock().unwrap().is_empty());
+
+    // Fetched again by hand, it is protected.
+    sqlx::query("UPDATE volume SET budget_bytes = 1000000")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let job = acquire::create(&state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&state, job.id).await.state, "succeeded");
+    sqlx::query("UPDATE volume SET budget_bytes = 4000")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let report = planner::run_once(&state).await.unwrap();
+    assert!(report.actions.iter().all(|a| a.kind != "remove"));
+    assert_eq!(
+        serde_json::to_value(&report.held[0]).unwrap()["reason"],
+        "manual"
+    );
+    assert!(dir.exists());
+}
+
+#[tokio::test]
+async fn the_admin_can_remove_a_torrent() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let web = tempfile::tempdir().unwrap();
+    let session = nunatakd::auth::create_session(&s.state.pool).await.unwrap();
+    let app = nunatakd::router(web.path(), s.state.clone());
+    let torrent: i64 = scalar(&s.state, "SELECT torrent_id FROM placement").await;
+    let delete = || {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/torrents/{torrent}"))
+            .header(
+                "cookie",
+                format!("{}={}", nunatakd::auth::SESSION_COOKIE, session.token),
+            )
+            .header("x-csrf-token", &session.csrf_token)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = app.clone().oneshot(delete()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(!s.volume.path().join("nunatak/torrents").join(V2).exists());
+    assert_eq!(scalar(&s.state, "SELECT count(*) FROM intent").await, 0);
+    let r = app.oneshot(delete()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+}
+
+// HTTPS fallback
+
+async fn hugging_face(files: &[(&str, &[u8])], status: u16) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    for (p, data) in files {
+        Mock::given(method("GET"))
+            .and(path(format!("/org/model/resolve/{}/{p}", "a".repeat(40))))
+            .respond_with(ResponseTemplate::new(status).set_body_bytes(data.to_vec()))
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+fn with_fallback(state: AppState, url: &str) -> AppState {
+    state.with_http_fallback(jobs::fallback::Fallback {
+        client: nunatakd::providers::huggingface::Client::new(url).unwrap(),
+        stall: Duration::ZERO,
+    })
+}
+
+#[tokio::test]
+async fn a_stalled_torrent_is_fetched_from_hugging_face_and_seeded() {
+    let s = setup(1 << 30, content(), &listed_ok()).await;
+    let hf = hugging_face(&listed_ok(), 200).await;
+    let state = with_fallback(s.state.clone(), &hf.uri());
+    *s.engine.stalled.lock().unwrap() = true;
+    let id = acquire::create(&state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap()
+        .id;
+    let job = settle(&state, id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    let progress = job.progress.unwrap();
+    assert_eq!(progress["http"], true);
+    assert_eq!(progress["http_bytes"], 5008);
+    assert_eq!(progress["files_verified"], 2);
+    // Added twice: by magnet, then back in seed mode over the fetched files.
+    let adds = s.engine.adds.lock().unwrap().clone();
+    assert_eq!(adds, vec![(V2.to_owned(), false), (V2.to_owned(), true)]);
+    let weights = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(V2)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(weights).unwrap(), vec![7u8; 5000]);
+    assert!(
+        !s.volume
+            .path()
+            .join("nunatak/incoming")
+            .join(id.to_string())
+            .exists()
+    );
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT count(*) FROM placement WHERE engine_state = 'seeding'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_gated_repository_fails_and_says_how_to_get_access() {
+    let s = setup(1 << 30, content(), &listed_ok()).await;
+    let hf = hugging_face(&listed_ok(), 403).await;
+    let state = with_fallback(s.state.clone(), &hf.uri());
+    *s.engine.stalled.lock().unwrap() = true;
+    let id = acquire::create(&state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap()
+        .id;
+    let job = settle(&state, id).await;
+    assert_eq!(job.state, "failed");
+    let error = job.error.unwrap();
+    assert!(error.contains("HF_TOKEN"), "{error}");
+    assert!(
+        !s.volume
+            .path()
+            .join("nunatak/incoming")
+            .join(id.to_string())
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn a_file_from_hugging_face_that_does_not_match_fails() {
+    let s = setup(1 << 30, content(), &listed_ok()).await;
+    let wrong: Vec<(&str, &[u8])> = vec![
+        ("config.json", b"{\"a\": 2}" as &[u8]),
+        ("weights.bin", &[7u8; 5000]),
+    ];
+    let hf = hugging_face(&wrong, 200).await;
+    let state = with_fallback(s.state.clone(), &hf.uri());
+    *s.engine.stalled.lock().unwrap() = true;
+    let id = acquire::create(&state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap()
+        .id;
+    let job = settle(&state, id).await;
+    assert_eq!(job.state, "failed");
+    assert!(job.error.unwrap().contains("SHA-256"));
+}
+
+// Client downloads
+
+#[tokio::test]
+async fn download_tokens_serve_files_with_ranges_until_revoked() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let torrent_id = scalar(&s.state, "SELECT torrent_id FROM placement").await;
+
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "x").unwrap();
+    let session = nunatakd::auth::create_session(&s.state.pool).await.unwrap();
+    let app = nunatakd::router(web.path(), s.state.clone());
+    let admin = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                "cookie",
+                format!("{}={}", nunatakd::auth::SESSION_COOKIE, session.token),
+            )
+            .header("x-csrf-token", &session.csrf_token)
+            .header("content-type", "application/json");
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        app.clone().oneshot(req.body(body).unwrap())
+    };
+    let public = |uri: &str, range: Option<&str>| {
+        let mut req = Request::builder().uri(uri).header("host", "nas.example");
+        if let Some(r) = range {
+            req = req.header("range", r);
+        }
+        app.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    let bytes = |r: axum::response::Response| async move {
+        r.into_body().collect().await.unwrap().to_bytes().to_vec()
+    };
+
+    // Not for anonymous callers.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/downloads/tokens")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = admin(
+        "POST",
+        "/api/v1/downloads/tokens",
+        Some(serde_json::json!({"torrent_id": torrent_id, "prefix": "../x"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = admin(
+        "POST",
+        "/api/v1/downloads/tokens",
+        Some(serde_json::json!({"torrent_id": torrent_id, "expires_hours": 2})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let created: serde_json::Value = serde_json::from_slice(&bytes(r).await).unwrap();
+    assert_eq!(created["files"], 2);
+    assert_eq!(created["bytes"], 5008);
+    let token = created["token"].as_str().unwrap().to_owned();
+    // Only a hash is stored.
+    let stored: String = sqlx::query_scalar("SELECT token_hash FROM download_token")
+        .fetch_one(&s.state.pool)
+        .await
+        .unwrap();
+    assert_ne!(stored, token);
+
+    let r = public(&format!("/dl/{token}/manifest.txt"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let manifest = String::from_utf8(bytes(r).await).unwrap();
+    assert!(
+        manifest.contains(&format!(
+            "http://nas.example/dl/{token}/files/weights.bin\n  out=weights.bin\n  checksum=sha-256={}",
+            sha(&[7u8; 5000])
+        )),
+        "{manifest}"
+    );
+
+    let url = format!("/dl/{token}/files/weights.bin");
+    let r = public(&url, None).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.headers().contains_key("etag"));
+    assert!(
+        r.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("weights.bin")
+    );
+    assert_eq!(bytes(r).await, vec![7u8; 5000]);
+    let r = public(&url, Some("bytes=4990-")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes(r).await.len(), 10);
+
+    let r = public(&format!("/dl/{token}/files/../../etc/passwd"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = public(&format!("/dl/{}/manifest.txt", "0".repeat(64)), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // A folder-scoped token sees only that folder.
+    let r = admin(
+        "POST",
+        "/api/v1/downloads/tokens",
+        Some(serde_json::json!({"torrent_id": torrent_id, "prefix": "onnx"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "no files in that folder");
+
+    let r = admin("GET", &format!("/api/v1/torrents/{torrent_id}/files"), None)
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&bytes(r).await).unwrap();
+    assert_eq!(listed[1]["path"], "weights.bin");
+    assert_eq!(listed[1]["size"], 5000);
+
+    let r = admin("GET", "/api/v1/downloads/tokens", None)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&bytes(r).await).unwrap();
+    assert_eq!(list[0]["active"], true);
+    assert_eq!(list[0]["label"], format!("org/model@{}", "a".repeat(40)));
+    assert!(list[0].get("token").is_none());
+
+    let id = created["id"].as_i64().unwrap();
+    let r = admin("DELETE", &format!("/api/v1/downloads/tokens/{id}"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let r = public(&url, None).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+// Pirate Face magnet index
+
+const ECHO_V1: &str = "e9849e8df34de6d2638b8bf726b5ea644de09c70";
+const ECHO_V2: &str = "54301c7759df0928134bbdfb286f276e3cc4967b3272b95be9b047b44ef47ee4";
+const INDEX_V2: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+#[tokio::test]
+async fn the_pirate_face_index_is_seeded_and_adds_listings_fetched_on_demand() {
+    use nunatakd::providers::{pirateface, pirateface_index};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let host = "127.0.0.1";
+    let ws = |repo: &str, rev: &str| {
+        format!(
+            "ws=http%3A%2F%2F{host}%3A{}%2Fapi%2Fws%2F{}%2F{rev}%2F",
+            server.address().port(),
+            repo.replace('/', "%2F")
+        )
+    };
+    let gone = "4".repeat(40);
+    let week1 = format!(
+        "magnet:?xt=urn:btih:{ECHO_V1}&xt=urn:btmh:1220{ECHO_V2}&{}\nmagnet:?xt=urn:btih:{gone}&{}\n",
+        ws(
+            "chaoyinshe/EchoVLM",
+            "8ddaef2a496f37034b61cb979d47760dfc76f9da"
+        ),
+        ws("org/old", &"5".repeat(40)),
+    );
+    let removed = format!("{gone}\n");
+    let shards = vec![
+        ("magnet-index/LICENSE".to_owned(), b"license".to_vec()),
+        (
+            "magnet-index/shards/2026-11-09.txt".to_owned(),
+            week1.clone().into_bytes(),
+        ),
+        (
+            "magnet-index/shards/removed-2026-11-16.txt".to_owned(),
+            removed.clone().into_bytes(),
+        ),
+    ];
+    let detail = serde_json::json!({
+        "repoId": "pirateface/magnet-index",
+        "revision": "f".repeat(40),
+        "magnet": format!("magnet:?xt=urn:btmh:1220{INDEX_V2}&xt=urn:btih:{}", "6".repeat(40)),
+        "files": [
+            {"path": "shards/2026-11-09.txt", "sha256": sha(week1.as_bytes())},
+            {"path": "shards/removed-2026-11-16.txt", "sha256": sha(removed.as_bytes())},
+        ],
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/torrents"))
+        .and(query_param("repo", "pirateface/magnet-index"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/torrents"))
+        .and(query_param("repo", "chaoyinshe/EchoVLM"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(include_str!("../fixtures/pirateface/echovlm.json")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/torrents/{ECHO_V1}.torrent")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(include_bytes!("../fixtures/pirateface/echovlm.torrent").to_vec()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let volume = tempfile::tempdir().unwrap();
+    let specs = vec![VolumeSpec {
+        name: "main".into(),
+        path: volume.path().to_path_buf(),
+        roles: vec![Role::Download, Role::Archive],
+        budget: 1 << 40,
+    }];
+    let pool = db::open_in_memory().await.unwrap();
+    nunatakd::storage::ledger::sync_volumes(&pool, &specs)
+        .await
+        .unwrap();
+    let engine = FakeEngine::new(shards);
+    let client = pirateface::Client::new(&server.uri())
+        .unwrap()
+        .with_request_gap(Duration::ZERO);
+    let state = AppState::new(pool, specs)
+        .with_torrent_engine(engine.clone())
+        .with_jobs(jobs::Runner::new(Duration::from_millis(20)))
+        .with_pirateface(client.clone());
+    let provider = store::ensure_provider(&state.pool, "pirateface", "pirateface")
+        .await
+        .unwrap();
+    // A listing the site took down, already in the catalog from the feed.
+    sqlx::query(
+        "INSERT INTO snapshot (id, repo_type, repo_id, revision) VALUES (90, 'model', 'org/older', NULL)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let l: i64 = sqlx::query_scalar(
+        "INSERT INTO listing (provider_id, snapshot_id, external_id, ready) VALUES (?1, 90, 'x', 1) RETURNING id",
+    )
+    .bind(provider)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO torrent (listing_id, infohash_v1) VALUES (?1, ?2)")
+        .bind(l)
+        .bind(&gone)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let stats = pirateface_index::sync_once(
+        &state,
+        &client,
+        host,
+        dir.path(),
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!((stats.entries, stats.added, stats.removed), (1, 1, 1));
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT stale_count FROM listing WHERE external_id = 'x'"
+        )
+        .await,
+        1
+    );
+    // The index keeps seeding and survives a reconcile.
+    acquire::reconcile(&state).await.unwrap();
+    assert!(engine.torrents.lock().unwrap().contains_key(INDEX_V2));
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT count(*) FROM system_torrent WHERE build = '2026-11-16'"
+        )
+        .await,
+        1
+    );
+
+    // The new listing has no details until someone asks for it.
+    let ready: bool = sqlx::query_scalar("SELECT ready FROM listing WHERE external_id = ?1")
+        .bind(ECHO_V2)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert!(!ready);
+    let req: acquire::AcquireRequest = serde_json::from_value(serde_json::json!({
+        "provider": "pirateface",
+        "external_id": ECHO_V2,
+    }))
+    .unwrap();
+    let job = acquire::create(&state, &req, acquire::Origin::Manual)
+        .await
+        .unwrap();
+    jobs::cancel(&state, job.id).await.unwrap();
+    assert_eq!(
+        scalar(
+            &state,
+            "SELECT file_count FROM listing WHERE external_id = '54301c7759df0928134bbdfb286f276e3cc4967b3272b95be9b047b44ef47ee4'"
+        )
+        .await,
+        17
+    );
 }

@@ -88,6 +88,32 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// These settings listening on `port` instead: every address in
+    /// `listen_interfaces` gets it, or `listen_port` when that is not set.
+    pub fn with_port(&self, port: u16) -> Settings {
+        let mut s = self.clone();
+        s.listen_port = port;
+        s.listen_interfaces = self.listen_interfaces.as_ref().map(|list| {
+            list.split(',')
+                .map(|entry| {
+                    let entry = entry.trim();
+                    match entry.rsplit_once(':') {
+                        // `[::1]:6881` or `10.0.0.2:6881`; a bare IPv6
+                        // address has no port to replace.
+                        Some((host, _))
+                            if !host.is_empty() && (!host.contains(':') || host.ends_with(']')) =>
+                        {
+                            format!("{host}:{port}")
+                        }
+                        _ => format!("{entry}:{port}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        s
+    }
+
     /// The settings the engine is configured with.
     pub fn engine_settings(&self) -> nunatak_engine_proto::Settings {
         let port = self.listen_port;
@@ -246,6 +272,7 @@ impl TorrentEngine for EngineHandle {
 /// A running supervisor.
 pub struct Supervisor {
     status: watch::Receiver<Status>,
+    port: PortControl,
     current: watch::Receiver<Option<Arc<EngineProcess>>>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -263,6 +290,12 @@ impl Supervisor {
         }
     }
 
+    /// Changes the listen port while running, such as to follow a VPN's
+    /// forwarded port.
+    pub fn port_control(&self) -> PortControl {
+        self.port.clone()
+    }
+
     /// Asks the engine to save its state and exit, and waits for it.
     pub async fn stop(self) {
         let _ = self.stop.send(true);
@@ -272,16 +305,43 @@ impl Supervisor {
     }
 }
 
+/// Overrides the configured listen port. `None` goes back to the config
+/// file's port.
+#[derive(Clone)]
+pub struct PortControl(Arc<watch::Sender<Option<u16>>>);
+
+impl PortControl {
+    /// A control and the receiving end, for a supervisor or a test.
+    pub fn new() -> (Self, watch::Receiver<Option<u16>>) {
+        let (tx, rx) = watch::channel(None);
+        (Self(Arc::new(tx)), rx)
+    }
+
+    pub fn set(&self, port: Option<u16>) {
+        self.0.send_if_modified(|p| {
+            let changed = *p != port;
+            *p = port;
+            changed
+        });
+    }
+
+    pub fn get(&self) -> Option<u16> {
+        *self.0.borrow()
+    }
+}
+
 /// Starts the supervisor. `state_dir` holds the engine's resume data and
 /// must be on local storage.
 pub fn start(settings: Settings, state_dir: PathBuf) -> Supervisor {
     let (status_tx, status) = watch::channel(Status::new(State::Starting));
     let (stop, stop_rx) = watch::channel(false);
     let (current_tx, current) = watch::channel(None);
+    let (port, port_rx) = PortControl::new();
     let task = tokio::spawn(supervise(
-        settings, state_dir, status_tx, current_tx, stop_rx,
+        settings, state_dir, status_tx, current_tx, stop_rx, port_rx,
     ));
     Supervisor {
+        port,
         status,
         current,
         stop,
@@ -337,7 +397,12 @@ async fn supervise(
     status: watch::Sender<Status>,
     current: watch::Sender<Option<Arc<EngineProcess>>>,
     mut stop: watch::Receiver<bool>,
+    mut port: watch::Receiver<Option<u16>>,
 ) {
+    let current_settings = |port: Option<u16>| match port {
+        Some(p) => settings.with_port(p),
+        None => settings.clone(),
+    };
     let Some(binary) = find_binary(settings.binary.as_deref()) else {
         let where_ = match &settings.binary {
             Some(p) => p.display().to_string(),
@@ -358,7 +423,8 @@ async fn supervise(
             s.listening.clear();
         });
         let started = Instant::now();
-        let error = match launch(&binary, &state_dir, &settings).await {
+        let launch_settings = current_settings(*port.borrow_and_update());
+        let error = match launch(&binary, &state_dir, &launch_settings).await {
             Ok(engine) => {
                 let engine = Arc::new(engine);
                 let info = engine.info().clone();
@@ -373,7 +439,8 @@ async fn supervise(
                     s.version = Some(info.version);
                     s.libtorrent = Some(info.libtorrent);
                 });
-                let outcome = watch_engine(&engine, &status, &mut stop).await;
+                let outcome =
+                    watch_engine(&engine, &status, &mut stop, &mut port, &current_settings).await;
                 current.send_replace(None);
                 match outcome {
                     Outcome::Stop => {
@@ -416,12 +483,27 @@ async fn watch_engine(
     engine: &EngineProcess,
     status: &watch::Sender<Status>,
     stop: &mut watch::Receiver<bool>,
+    port: &mut watch::Receiver<Option<u16>>,
+    settings_for: &impl Fn(Option<u16>) -> Settings,
 ) -> Outcome {
     let mut events = engine.subscribe();
     loop {
         tokio::select! {
             // A dropped sender also means stop.
             _ = stop.changed() => return Outcome::Stop,
+            Ok(()) = port.changed() => {
+                let wanted = *port.borrow_and_update();
+                let settings = settings_for(wanted);
+                tracing::info!(port = settings.listen_port, "torrent engine: changing the listen port");
+                status.send_modify(|s| s.listening.clear());
+                if let Err(e) = engine
+                    .request(Command::Configure(settings.engine_settings()))
+                    .await
+                {
+                    tracing::warn!("cannot change the listen port: {e}");
+                    status.send_modify(|s| s.last_error = Some(format!("cannot change the listen port: {e}")));
+                }
+            }
             exit = engine.wait() => {
                 return Outcome::Exited(match exit {
                     Ok(code) => format!("exited with {code}"),
@@ -473,6 +555,24 @@ mod tests {
             ..s
         };
         assert_eq!(s.engine_settings().listen_interfaces, "10.0.0.2:1234");
+    }
+
+    #[test]
+    fn a_new_port_replaces_every_configured_one() {
+        let s = Settings::default().with_port(40000);
+        assert_eq!(
+            s.engine_settings().listen_interfaces,
+            "0.0.0.0:40000,[::]:40000"
+        );
+        let s = Settings {
+            listen_interfaces: Some("10.0.0.2:1234, [::1]:1234,tun0".into()),
+            ..Settings::default()
+        }
+        .with_port(5914);
+        assert_eq!(
+            s.engine_settings().listen_interfaces,
+            "10.0.0.2:5914,[::1]:5914,tun0:5914"
+        );
     }
 
     #[test]

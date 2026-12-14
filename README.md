@@ -9,9 +9,9 @@ Nunatak is a self-hosted archive manager for open-weight AI models and datasets.
 
 ## Status
 
-Early development. The daemon serves a health check, a placeholder web page and a JSON API behind an admin login. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits.
+Early development. The daemon serves a health check, a web UI and a JSON API behind an admin login. It checks the configured storage volumes and records budgets, usage and space reservations, and it syncs the OpenFace catalog hourly and Pirate Face's feed of new torrents every six hours into its database. It runs the torrent engine, a helper process that embeds libtorrent, and restarts it if it exits.
 
-A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. There is no migration to archive volumes, clean-up, HTTP fallback or download UI yet.
+A catalog listing can be downloaded by hand through the API: Nunatak reserves space on a download volume, fetches the torrent, checks every file against the provider's SHA-256 and keeps seeding it. A planner scores the catalog and shows what it would download; it starts downloads itself only when turned on. When there is a separate archive volume, each verified torrent is then moved there and keeps seeding from it: by hardlink when the two volumes share a filesystem, otherwise by a copy that is read back and checked before the original is deleted. When a torrent makes no progress for 30 minutes, Nunatak fetches its files from Hugging Face over HTTPS at the pinned commit, checks them against the provider's SHA-256 and seeds them. Files can be fetched to your own computer with expiring download links (see below). It can follow a gluetun VPN's forwarded port and reads Pirate Face's full catalog from its index torrent. The web UI covers storage, the engine and VPN, the catalog with downloads, held torrents with download links, jobs, and the planner's plan. A model larger than the download volume downloads straight onto the archive volume instead of in batches.
 
 ## Planned
 
@@ -126,7 +126,10 @@ interval_minutes = 60   # at least 10
 enabled = true
 url = "https://pirateface.co"
 interval_hours = 6      # at least 6, as Pirate Face asks
+index = true            # download and seed Pirate Face's full catalog (needs the engine)
 ```
+
+With `index = true` and the engine on, Nunatak downloads Pirate Face's catalog torrent, `pirateface/magnet-index`, once a day into the data folder and keeps seeding it. Every model in it appears in the catalog. Their file lists and checksums are fetched from Pirate Face only when you ask to download one.
 
 Torrent engine settings are optional too. These are the defaults:
 
@@ -147,9 +150,18 @@ posix_disk_io = false       # plain reads and writes instead of memory-mapped fi
 # binary = "/path/to/nunatak-engine"   # default: next to nunatakd, then PATH
 ```
 
+Behind gluetun, Nunatak can follow the VPN's forwarded port (see `docs/deployment.md`). The API key goes in the environment variable `GLUETUN_API_KEY`, not in this file:
+
+```toml
+[vpn]
+gluetun_url = "http://127.0.0.1:8000"   # unset: no VPN managed by Nunatak
+follow_forwarded_port = true
+poll_seconds = 60
+```
+
 The engine keeps its resume data in `<data dir>/engine`. When it stops it saves resume data, which can take several seconds with many torrents, so give the container time to stop (`stop_grace_period: 60s` in Compose).
 
-The planner decides what to download on its own, best score first, within each download volume's budget. It starts in dry-run mode: it works out a plan every hour and shows it at `/api/v1/plan` (each item's score is broken down by signal), but downloads nothing until `mode = "on"`. `POST /api/v1/plan` plans now. These are the defaults:
+The planner decides what to download and what to remove on its own, within each volume's budget. A volume above its fill limit has its lowest-scoring torrents removed until it is a few percent below, and a clearly better new item can replace low-scoring held data when space is short. Anything you pinned, followed or downloaded by hand, and tier 0 by default, is never removed. It starts in dry-run mode: it works out a plan every hour and shows it at `/api/v1/plan` (each item's score is broken down by signal), but downloads nothing until `mode = "on"`. `POST /api/v1/plan` plans now. These are the defaults:
 
 ```toml
 [planner]
@@ -157,9 +169,12 @@ mode = "dry_run"              # "off", "dry_run" or "on"
 strategy = "balanced"         # "endangered-first", "user-first" or "balanced"
 interval_minutes = 60
 max_active_downloads = 2
-fill_percent = 90             # of each download volume's budget
+fill_percent = 90             # high-water mark, of each volume's budget
+hysteresis_percent = 5        # clean-up goes down to fill_percent minus this
 min_score = 0.0
 allowed_security = ["safe"]   # OpenFace listings with another security status are skipped
+protected_max_tier = 0        # never remove tiers at or below this; -1 for none
+swap_margin = 1.0             # how much better a new item must score to replace held data
 
 [planner.weights]             # optional: replaces the strategy's weight for a signal
 # tier = 2.0
@@ -169,7 +184,36 @@ allowed_security = ["safe"]   # OpenFace listings with another security status a
 # size = 1.0
 ```
 
-Downloads the planner starts can be removed by the clean-up step later. Downloads you start by hand with `/api/v1/acquire` are kept.
+Hugging Face is the fallback when a torrent stalls. These are the defaults:
+
+```toml
+[huggingface]
+url = "https://huggingface.co"
+fallback = true               # fetch over HTTPS when a torrent stalls
+stall_minutes = 30            # no progress for this long counts as stalled
+```
+
+Gated repositories need you to accept their terms on the Hugging Face website first; Nunatak never does it for you. Then set the environment variable `HF_TOKEN` to an access token from your Hugging Face account. Without it, a stalled download of a gated repository fails and says so.
+
+Downloads the planner starts can be removed by it later. Downloads you start by hand with `/api/v1/acquire` are kept until you remove them with `DELETE /api/v1/torrents/{id}`.
+
+## Downloading to your own computer
+
+A download link gives anyone who has it access to the files of one torrent Nunatak holds, or one folder inside it, until it expires. No login is needed to use it, so treat it like a password. Create one with the admin API:
+
+```sh
+POST /api/v1/downloads/tokens
+{"torrent_id": 3, "prefix": "onnx", "expires_hours": 48}
+```
+
+`prefix` is optional (default: every file) and `expires_hours` defaults to 168 (a week). The answer holds the token once; only a hash of it is stored. `GET /api/v1/torrents/{id}/files` lists what a link could serve, `GET /api/v1/downloads/tokens` lists links, and `DELETE /api/v1/downloads/tokens/{id}` revokes one.
+
+With a token:
+
+- `/dl/<token>/manifest.txt` lists every file. `aria2c -i manifest.txt` fetches them all, keeps the folder layout, resumes, and checks each file's SHA-256. `wget -i` also works, without the layout or checks.
+- `/dl/<token>/files/<path>` is one file. Browsers and `curl -C -` can resume it.
+
+The links in the manifest use the address you reached Nunatak on. Behind a reverse proxy, have it pass `X-Forwarded-Host` and `X-Forwarded-Proto`.
 
 ## License
 

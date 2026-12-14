@@ -367,3 +367,101 @@ async fn bad_requests_get_errors_not_crashes() {
     let status = engine.shutdown(Duration::from_secs(30)).await.unwrap();
     assert!(status.success());
 }
+
+#[tokio::test]
+async fn a_torrent_keeps_seeding_after_its_files_are_moved_and_it_is_pointed_at_them() {
+    let fx = fixture();
+    let (engine, _) = start(&fx.root.join("state")).await;
+    let torrent = add(
+        &engine,
+        Source::metainfo(&fx.metainfo),
+        &fx.root.join("seed"),
+        vec![],
+    )
+    .await;
+    wait_for_state(&engine, &torrent, &[TorrentState::Seeding]).await;
+    let old = fx.root.join("seed");
+    assert_eq!(
+        status(&engine, &torrent).await.save_path,
+        old.to_str().unwrap()
+    );
+
+    // Copy the files elsewhere, as a migration would, then repoint.
+    let new = fx.root.join("archive");
+    std::fs::create_dir_all(new.join("set")).unwrap();
+    for f in ["a.bin", "b.bin"] {
+        std::fs::copy(old.join("set").join(f), new.join("set").join(f)).unwrap();
+    }
+    engine
+        .request(Command::SetSavePath {
+            torrent: torrent.clone(),
+            save_path: new.to_str().unwrap().to_owned(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while status(&engine, &torrent).await.save_path != new.to_str().unwrap() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("save path changed");
+
+    // The old copy can go; a full check finds every piece in the new place.
+    std::fs::remove_dir_all(&old).unwrap();
+    engine
+        .request(Command::Recheck {
+            torrent: torrent.clone(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_state(&engine, &torrent, &[TorrentState::Seeding]).await;
+    let s = status(&engine, &torrent).await;
+    assert_eq!(s.progress_ppm, 1_000_000, "{s:?}");
+    assert!(!old.exists(), "nothing was written back to the old folder");
+
+    let e = engine
+        .request(Command::SetSavePath {
+            torrent: torrent.clone(),
+            save_path: String::new(),
+        })
+        .await
+        .expect_err("empty path refused");
+    assert!(e.to_string().contains("empty"));
+    engine.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+#[tokio::test]
+async fn configuring_a_running_engine_moves_its_listen_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, first) = start(dir.path()).await;
+    // A port that was free a moment ago.
+    let wanted = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    assert_ne!(wanted, first);
+    let mut events = engine.subscribe();
+    let moved = Settings {
+        listen_interfaces: format!("127.0.0.1:{wanted}"),
+        ..settings()
+    };
+    assert_eq!(
+        engine.request(Command::Configure(moved)).await.unwrap(),
+        Response::Done
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Listening { port, .. } = events.recv().await.unwrap()
+                && port == wanted
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("engine did not move to the new port");
+    engine.shutdown(Duration::from_secs(10)).await.unwrap();
+}

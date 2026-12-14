@@ -30,7 +30,7 @@ Facts about OpenFace below were read from its public repository (`openface-ai/op
 - **SQLite lives on a local Docker volume.** SQLite file locking is not reliable over NFS. The database holds metadata only, so it stays small (well under 1 GB at the target scale).
 - The web UI is a static build served by nunatakd. One process, one port.
 - **The VPN is optional.** Nunatak runs the same with no VPN, behind gluetun, or behind any other setup that routes its traffic. gluetun is the documented option: Nunatak joins its network namespace (`network_mode: service:gluetun`) and, if given gluetun's control address, reads VPN status and the forwarded port from it.
-- **The listen port comes from one of three places:** gluetun's forwarded port, a fixed port in settings, or UPnP/NAT-PMP on the local router when no VPN is used. Forwarded ports can change (some VPN providers reassign them on reconnect), so Nunatak watches for changes and updates the engine without a restart. **[server test]**
+- **The listen port comes from one of three places:** gluetun's forwarded port, a fixed port in settings, or UPnP/NAT-PMP on the local router when no VPN is used. Forwarded ports can change (some VPN providers reassign them on reconnect), so Nunatak watches for changes and updates the engine without a restart. **[server test]** Built (first cut): `[vpn] gluetun_url` turns on a poller of `GET /v1/vpn/status` and `GET /v1/portforward` (API key or basic auth from the environment). A new forwarded port is sent to the running engine as a fresh `Configure`; every address in `listen_interfaces` gets the new port, and restarts use it too. `GET /api/v1/vpn` reports the last reading. Holding traffic while the VPN is down is left to gluetun's firewall for now.
 
 ## 2. Identity and data model
 
@@ -124,7 +124,7 @@ pub trait Provider: Send + Sync {
 - Tree listing gives the LFS SHA-256 for large files. Small non-LFS files carry only a Git blob SHA-1, so those are hashed on arrival and checked against the Git blob ID.
 - Gated repositories need the user's own token and accepted terms. Unauthenticated by default.
 - **Cross-check.** Before Nunatak trusts another provider's manifest (OpenFace's or Pirate Face's per-file SHA-256), it compares it with Hugging Face's tree at the same commit: same paths, same sizes, and the same SHA-256 wherever Hugging Face has one. A listing that covers part of a snapshot may leave Hugging Face files out; that is not a mismatch. A mismatch or a file missing upstream stops the download until the user decides.
-- **Built so far:** the client (commit resolution, paged tree listing, download URLs, optional token) and the cross-check, tested against a mock server. The acquire pipeline will call them. Hugging Face is not reachable from the cloud sessions this is developed in, so the client has not yet run against the live service **[server test]**.
+- **Built so far:** the client (commit resolution, paged tree listing, download URLs, optional token) and the cross-check, tested against a mock server. The acquire job uses the client for its HTTP fallback. Hugging Face is not reachable from the cloud sessions this is developed in, so the client has not yet run against the live service **[server test]**.
 
 ### Pirate Face
 
@@ -145,7 +145,9 @@ Pirate Face documents its API for agents and tools in `https://pirateface.co/ski
 
 Adapter rules: the documented cadence with backoff, a generic user agent, a local `.torrent` cache, and treating a listing as gone only after several consecutive refreshes say so. The key is optional and never sent anywhere but Pirate Face.
 
-**Built so far:** the RSS feed every 6 hours (at least), and for each torrent not yet stored, `/api/torrents?repo=` for per-file SHA-256 (trying each quant until one has the feed's info hash) and the `.torrent` for sizes, v2 pieces roots and piece length. Requests for one feed are spaced a second apart, and a rate limit stops the run and is honoured. Known torrents only get their seeder counts updated. Web seeds are removed from stored magnets. Nothing is marked stale from the feed, which lists only recent torrents. Reading `pirateface/magnet-index` needs the torrent engine and comes after it.
+**Built so far:** the RSS feed every 6 hours (at least), and for each torrent not yet stored, `/api/torrents?repo=` for per-file SHA-256 (trying each quant until one has the feed's info hash) and the `.torrent` for sizes, v2 pieces roots and piece length. Requests for one feed are spaced a second apart, and a rate limit stops the run and is honoured. Known torrents only get their seeder counts updated. Web seeds are removed from stored magnets. Nothing is marked stale from the feed, which lists only recent torrents.
+
+**Index, built (first cut):** once a day, `/api/torrents?repo=pirateface/magnet-index` names the current build's magnet and each shard's SHA-256. The engine downloads it into `<data dir>/pirateface-index` and keeps seeding it; the build is recorded in a `system_torrent` table, which the engine reconciler re-adds and never removes. A new build is added over the same folder (it holds every earlier shard byte for byte) and the old one is dropped from the engine. When the site is unreachable, the last known build is used. Shards are read the way Pirate Face's own `pf` tool reads them: builds in date order, last line per repository wins, each build's removals applied after its shard, exactly one web seed on the site's own host naming a plain repository, and an unreadable removals file disables the whole index. Shards that do not match their SHA-256 are treated as unreadable. Entries not yet stored become listings with `ready = 0` (magnet, info hashes, repository and commit only). Listings whose torrent was taken down get `stale_count = 1`. The full details of an index-only listing are fetched when it is acquired (one `/api/torrents` call and the `.torrent`), or when the feed next mentions it; the planner cannot rank such listings until then, because it has no size or seeder count. Pirate Face datasets are still stored as models. Live behaviour of the index torrent is untested here **[server test]**.
 
 **First release** works without a key: catalog, search, download, verify and seed. Models whose licence needs terms accepted are listed as needing a Pirate Face key and skipped. Key support (terms acceptance, then the seeding tracker for points) comes next; submitting torrents comes after that.
 
@@ -244,7 +246,7 @@ Per provider, on its own interval. Upsert listings, snapshots, blobs and torrent
 The planner runs after every sync and on a timer. It is a pure function from (catalog, intents, local state, budgets, strategy) to a list of desired actions: fetch, select files, seed, migrate, de-seed, delete. In dry-run mode the list is shown and logged, not executed. The audit log records every executed action and its reason.
 
 ### Acquire
-**Built (first cut):** a manual acquire of one catalog listing by BitTorrent. The job reserves the listing's size on the download volume with the most room, adds the torrent to the engine, waits for it to complete, hashes every file against the provider's SHA-256, then releases the reservation and leaves the torrent seeding. Files with no published hash are counted as unverified (the engine has still checked their pieces). A torrent larger than its listing, a full budget or a hash mismatch fails the job, and a failed or cancelled job removes the torrent and its files. When the engine (re)starts, seeding torrents it lost are added back in seed mode and torrents Nunatak does not hold are removed. Not built yet: hardlinks from local replicas, HTTP sources, and hashing while data streams in (files are read once after download).
+**Built (first cut):** a manual acquire of one catalog listing by BitTorrent. The job reserves the listing's size on the download volume with the most room, adds the torrent to the engine, waits for it to complete, hashes every file against the provider's SHA-256, then releases the reservation and leaves the torrent seeding. Files with no published hash are counted as unverified (the engine has still checked their pieces). A torrent larger than its listing, a full budget or a hash mismatch fails the job, and a failed or cancelled job removes the torrent and its files. When the engine (re)starts, seeding torrents it lost are added back in seed mode and torrents Nunatak does not hold are removed. **HTTP fallback (built, first cut):** when a torrent's downloaded bytes have not grown for `stall_minutes` (default 30), the job removes it from the engine, fetches each file from Hugging Face at the listing's pinned commit with resumable ranged requests into `<volume>/nunatak/incoming/<job>/`, hashes it while it streams, compares it with the provider's SHA-256 and renames it into the torrent's layout. The torrent is then added back in seed mode and the usual Verify step skips files already verified. A gated repository (401/403) or a missing file fails the job with a message; network errors retry and resume. Without metadata, the layout is worked out only for a whole snapshot with a known torrent name. The live service is untested here **[server test]**. Not built yet: hardlinks from local replicas, per-host rate limits, provider HTTP URLs other than Hugging Face, and hashing while BitTorrent data streams in.
 
 1. Reserve space on a download volume.
 2. Pick sources in order: local replica (hardlink) → P2P with WebSeeds → plain HTTPS (Hugging Face or provider URLs). Fall back on stall or failure, with per-host rate limits.
@@ -262,6 +264,8 @@ Register verified torrents with the engine. Keep the active set within configure
 ### Migrate (download → archive)
 Skipped entirely when one volume has both roles.
 
+**Built (first cut):** a `migrate` job is queued when an acquire finishes on a download-only volume, and at start-up for any torrent still on one. It reserves the size on the archive volume with the most room (a full archive leaves the torrent seeding where it is and retries later), hardlinks each file when the probe says the pair can, otherwise copies it with resume from the partial file's length, `fsync`s it and reads it back against the SHA-256 (or against the original when no hash was published). The engine is pointed at the new folder with libtorrent's `move_storage(…, reset_save_path)`, and the download copy is deleted only after the engine reports the new save path. Resume is per file, not per byte offset within a job row. Not built yet: per-volume-pair concurrency settings and measured throughput.
+
 1. If both volumes are the same filesystem, `rename` and update the save path. Done.
 2. Otherwise reserve space on archive, then copy file by file into `<archive>/.../<name>.partial/`. Record the byte offset per file in the job row, so a restart resumes mid-file.
 3. `fsync` each file, re-hash the archive copy, and compare to the expected SHA-256.
@@ -271,6 +275,8 @@ Skipped entirely when one volume has both roles.
 Copy throughput and memory are bounded: fixed-size buffers and configurable concurrency per volume pair (default: one large file at a time, which suits most storage).
 
 ### Rolling migration (snapshots larger than the download volume)
+**Not built yet.** For now a torrent larger than every download volume's whole budget downloads straight onto an archive volume.
+
 The download volume only has to hold data in flight, not whole models. When a snapshot is larger than its free budget, it is fetched in batches of files:
 
 1. The planner sizes each batch automatically: it starts as many files as fit below the download volume's high-water mark (see Backpressure) and adds more as migrations free space. There is no batch-size setting. Selection uses engine file priorities (or per-file HTTP jobs); other files stay at priority 0. A single file larger than the whole download volume is written straight to the archive volume instead.
@@ -289,6 +295,8 @@ If an archive volume accepts data more slowly than downloads arrive, the downloa
 When the archive keeps up, or there is only one volume, this never triggers. Read-back verification after each copy doubles archive I/O. It is on by default, because it is the only proof the archive copy is correct before the original is deleted, and can be deferred to the periodic re-verify for users who accept that risk.
 
 ### Clean up
+**Built (first cut),** as passes of the planner: a volume whose used plus reserved bytes pass the high-water mark has held torrents removed (obsolete first, then lowest score) until it is under the low-water mark; and a candidate that does not fit where its data ends up may replace held torrents that score at least `swap_margin` lower. Space on a download volume is never made by removing data, since migrations free it. De-seeding without deleting is not used yet: it saves bandwidth, not space. Blob sharing between torrents (hardlinks) is not built, so no blob check is needed yet.
+
 Candidates are ranked by lowest score. The cleaner never removes anything that is pinned, followed, `manual`, or above the protected-tier threshold, and never deletes a blob that another kept torrent still references. It prefers de-seeding to deleting, and deleting a download-volume copy (when an archive copy exists) to deleting from the archive. A hysteresis band (default 5% of budget) stops add/delete thrashing.
 
 ## 7. Priority scoring
@@ -324,11 +332,18 @@ JSON over HTTP under `/api/v1`, served by axum. The admin is authenticated by a 
 - `GET /settings`, `PUT /settings`, `GET /audit`
 
 ### Client downloads
-- `POST /downloads/tokens` creates an expiring token scoped to a snapshot and optional path prefix. Only a hash of the token is stored.
-- `GET /dl/{token}/{path}` serves one file with `Range`, `ETag` and `Last-Modified`, so browsers and `curl -C -` can resume.
-- `GET /dl/{token}/manifest.txt` lists every file URL in scope, for `aria2c -i` or `wget -i`. For multi-file trees this is the recommended path; a browser cannot resume a streamed archive.
+- **Built (first cut):** tokens are scoped to one held torrent and an optional folder, because a torrent is what Nunatak holds on disk; a snapshot split into parts needs one token per part for now.
+- `POST /downloads/tokens` creates an expiring token (default a week, at most a year). Only a hash of the token is stored. `GET /downloads/tokens` lists them, `DELETE /downloads/tokens/{id}` revokes one, and `GET /torrents/{id}/files` lists what a token could serve.
+- `GET /dl/{token}/files/{path}` serves one file with `Range`, `ETag` and `Last-Modified` (tower-http's `ServeFile`), so browsers and `curl -C -` can resume. The path is looked up in the database, never joined onto a directory. Only a seeding torrent's files are served.
+- `GET /dl/{token}/manifest.txt` lists every file URL in scope in aria2c's input format, with `out=` for the folder layout and `checksum=sha-256=` where the hash is known; `wget -i` reads the URLs. For multi-file trees this is the recommended path; a browser cannot resume a streamed archive. URLs are built from `X-Forwarded-Host`/`Host` and `X-Forwarded-Proto`.
+- Not built yet: the ZIP stream and the bandwidth cap below.
 - `GET /dl/{token}.zip` streams an uncompressed ZIP for small selections, with a size cap.
 - Files are read with ranged I/O; nothing is buffered in memory. Downloads have their own bandwidth cap so they do not starve seeding.
+
+### Web UI
+- **Built (first cut):** a React app with no router or state library, served by nunatakd from `web/dist`. It checks `/auth/status` and shows first-time setup (with the setup code from the log) or login, then six sections: Overview (volumes with budget meters, engine, VPN, providers), Catalog (search, paging, download), Torrents (state and engine figures, file list, download links limited to a folder, remove), Jobs (progress, cancel, retry), Planner (mode, actions and best candidates, plan now) and Download links (list, revoke). Lists poll every 5 to 60 seconds; `GET /events` (server-sent events) would replace that later.
+- Only brand tokens are used. Dark mode keeps the approach of the placeholder page (Granite ground, on-dark text, bordered cards) until dark surface tokens are reviewed. There are no status colors: states are words, errors are marked with text and a border, and Lichen is used only for focus and the current section.
+- Not built yet: a file tree for very large torrents (the file list is flat), intents (follow, pin), settings, and the audit log.
 
 ## 9. CLI
 

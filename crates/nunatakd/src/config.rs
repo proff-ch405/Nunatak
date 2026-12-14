@@ -168,6 +168,10 @@ pub struct FileConfig {
     pub engine: engine::Settings,
     #[serde(default)]
     pub planner: crate::planner::Settings,
+    #[serde(default)]
+    pub huggingface: crate::providers::huggingface::Settings,
+    #[serde(default)]
+    pub vpn: crate::vpn::Settings,
 }
 
 /// Reads and checks the config file. A missing file means defaults and no
