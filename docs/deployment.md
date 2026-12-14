@@ -34,7 +34,9 @@ Optional advice for common setups. Nunatak does not require any of these; it pro
 ## VPN (gluetun)
 
 - Put Nunatak in gluetun's network namespace and publish Nunatak's UI port on the gluetun service.
-- To get a forwarded port, enable port forwarding in gluetun for providers that support it. For now, set `listen_port` in `[engine]` to the forwarded port. Following gluetun's port as it changes is planned. **[test]**
+- To get a forwarded port, enable port forwarding in gluetun for providers that support it, and point Nunatak at gluetun's control server with `gluetun_url` in `[vpn]` (in the shared namespace that is `http://127.0.0.1:8000`). Nunatak checks it every minute and moves the engine's listen port when the forwarded port changes, without a restart. **[test]**
+- gluetun requires authentication on its control server. Give it an API key (`docker run --rm qmcgaw/gluetun genkey` makes one) for at least `GET /v1/vpn/status` and `GET /v1/portforward`, and pass the same key to Nunatak as `GLUETUN_API_KEY`. `GLUETUN_USERNAME` and `GLUETUN_PASSWORD` work for basic authentication instead. Keep these in an env file that is not committed.
+- `/api/v1/vpn` shows what Nunatak last read. Without `gluetun_url` it reports `configured: false`, and traffic goes out however the container's network sends it.
 - If replies to your LAN or private network are blocked, list those ranges in `FIREWALL_OUTBOUND_SUBNETS`.
 
 ## Reaching the UI from elsewhere

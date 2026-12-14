@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod planner;
 pub mod providers;
 pub mod storage;
+pub mod vpn;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -50,6 +51,7 @@ pub struct AppState {
     pub http_fallback: Option<Arc<jobs::fallback::Fallback>>,
     /// Fetches details of Pirate Face listings on demand.
     pub pirateface: Option<Arc<providers::pirateface::Client>>,
+    pub vpn: watch::Receiver<vpn::Status>,
 }
 
 impl AppState {
@@ -65,7 +67,14 @@ impl AppState {
             planner: Arc::new(planner::Planner::default()),
             http_fallback: None,
             pirateface: None,
+            vpn: watch::channel(vpn::Status::default()).1,
         }
+    }
+
+    /// Reports VPN status from `status`.
+    pub fn with_vpn(mut self, status: watch::Receiver<vpn::Status>) -> Self {
+        self.vpn = status;
+        self
     }
 
     /// Fetches Pirate Face details on demand with `client`.
@@ -307,6 +316,10 @@ async fn list_torrents(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn get_vpn(State(state): State<AppState>) -> Json<vpn::Status> {
+    Json(state.vpn.borrow().clone())
+}
+
 async fn get_engine(State(state): State<AppState>) -> Json<engine::Status> {
     Json(state.engine.borrow().clone())
 }
@@ -382,6 +395,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/providers", get(get_providers))
         .route("/catalog", get(get_catalog))
         .route("/engine", get(get_engine))
+        .route("/vpn", get(get_vpn))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
         .route("/torrents/{id}", axum::routing::delete(remove_torrent))

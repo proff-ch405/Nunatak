@@ -150,6 +150,15 @@ posix_disk_io = false       # plain reads and writes instead of memory-mapped fi
 # binary = "/path/to/nunatak-engine"   # default: next to nunatakd, then PATH
 ```
 
+Behind gluetun, Nunatak can follow the VPN's forwarded port (see `docs/deployment.md`). The API key goes in the environment variable `GLUETUN_API_KEY`, not in this file:
+
+```toml
+[vpn]
+gluetun_url = "http://127.0.0.1:8000"   # unset: no VPN managed by Nunatak
+follow_forwarded_port = true
+poll_seconds = 60
+```
+
 The engine keeps its resume data in `<data dir>/engine`. When it stops it saves resume data, which can take several seconds with many torrents, so give the container time to stop (`stop_grace_period: 60s` in Compose).
 
 The planner decides what to download and what to remove on its own, within each volume's budget. A volume above its fill limit has its lowest-scoring torrents removed until it is a few percent below, and a clearly better new item can replace low-scoring held data when space is short. Anything you pinned, followed or downloaded by hand, and tier 0 by default, is never removed. It starts in dry-run mode: it works out a plan every hour and shows it at `/api/v1/plan` (each item's score is broken down by signal), but downloads nothing until `mode = "on"`. `POST /api/v1/plan` plans now. These are the defaults:

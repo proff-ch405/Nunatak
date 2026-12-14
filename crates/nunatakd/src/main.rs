@@ -76,6 +76,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("the torrent engine is turned off in the config file");
         None
     };
+    if let Some(url) = &file.vpn.gluetun_url {
+        let client = nunatakd::vpn::Client::from_env(url)?;
+        let (tx, rx) = tokio::sync::watch::channel(nunatakd::vpn::Status {
+            configured: true,
+            ..Default::default()
+        });
+        state = state.with_vpn(rx);
+        tokio::spawn(nunatakd::vpn::run(
+            file.vpn.clone(),
+            client,
+            tx,
+            engine.as_ref().map(|e| e.port_control()),
+        ));
+    }
     if file.openface.enabled {
         tokio::spawn(nunatakd::providers::openface::run(
             state.pool.clone(),

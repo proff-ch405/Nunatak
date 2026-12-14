@@ -431,3 +431,37 @@ async fn a_torrent_keeps_seeding_after_its_files_are_moved_and_it_is_pointed_at_
     assert!(e.to_string().contains("empty"));
     engine.shutdown(Duration::from_secs(30)).await.unwrap();
 }
+
+#[tokio::test]
+async fn configuring_a_running_engine_moves_its_listen_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, first) = start(dir.path()).await;
+    // A port that was free a moment ago.
+    let wanted = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    assert_ne!(wanted, first);
+    let mut events = engine.subscribe();
+    let moved = Settings {
+        listen_interfaces: format!("127.0.0.1:{wanted}"),
+        ..settings()
+    };
+    assert_eq!(
+        engine.request(Command::Configure(moved)).await.unwrap(),
+        Response::Done
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Listening { port, .. } = events.recv().await.unwrap()
+                && port == wanted
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("engine did not move to the new port");
+    engine.shutdown(Duration::from_secs(10)).await.unwrap();
+}
