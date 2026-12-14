@@ -152,6 +152,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     nunatakd::jobs::seeding::spawn(&state);
     nunatakd::stats::spawn(&state);
     nunatakd::providers::pirateface_account::spawn(&state);
+    nunatakd::providers::openface::spawn_heartbeat(&state, &file.openface);
     nunatakd::storage::pressure::spawn(&state, file.backpressure);
     tokio::spawn(nunatakd::scrub::run(state.clone(), file.verify.clone()));
     nunatakd::planner::load_saved(&state)

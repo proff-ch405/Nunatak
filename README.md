@@ -140,6 +140,8 @@ Provider settings are optional. These are the defaults:
 enabled = true
 url = "https://openface.co"
 interval_minutes = 60   # at least 10
+heartbeat = false       # report what you seed to OpenFace; off by default
+region = ""             # optional, sent with the report
 
 [pirateface]
 enabled = true
@@ -147,6 +149,10 @@ url = "https://pirateface.co"
 interval_hours = 6      # at least 6, as Pirate Face asks
 index = true            # download and seed Pirate Face's full catalog (needs the engine)
 ```
+
+With `heartbeat = true`, Nunatak tells OpenFace every five minutes which of its torrents you seed, under a random peer ID, as OpenFace's own seeder does. That shares your address and holdings with OpenFace, so it is off unless you turn it on. Nothing is sent while the VPN is down.
+
+A Pirate Face account key is optional. Put it in the environment variable `PIRATEFACE_KEY` (it starts with `pfct_`, from https://pirateface.co/settings), never in this file. With it, Nunatak adds your account's seeding tracker to the Pirate Face torrents it seeds, so the seeding counts for your account, and you can accept a licence's terms from the web UI when Pirate Face withholds a model until they are accepted. The key is sent only to pirateface.co and never logged. Nunatak never accepts terms on its own.
 
 With `index = true` and the engine on, Nunatak downloads Pirate Face's catalog torrent, `pirateface/magnet-index`, once a day into the data folder and keeps seeding it. Every model in it appears in the catalog. Their file lists and checksums are fetched from Pirate Face only when you ask to download one.
 

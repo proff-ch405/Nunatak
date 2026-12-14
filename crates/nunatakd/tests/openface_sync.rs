@@ -164,3 +164,75 @@ async fn garbage_catalog_changes_nothing() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+#[tokio::test]
+async fn seeding_reports_name_what_is_held_under_a_lasting_peer_id() {
+    use nunatakd::storage::{Role, VolumeSpec};
+    let (server, pool, id, client) = setup().await;
+    let (items, _) = openface::parse_catalog(FIXTURE);
+    store::apply_full_sync(&pool, id, &items, None)
+        .await
+        .unwrap();
+
+    let peer = openface::peer_id(&pool).await.unwrap();
+    assert!(peer.starts_with("nunatak-"));
+    assert_eq!(openface::peer_id(&pool).await.unwrap(), peer, "kept");
+    assert!(
+        openface::heartbeat_body(&pool, &peer, "eu")
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing held, nothing sent"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let specs = vec![VolumeSpec {
+        name: "main".into(),
+        path: dir.path().to_path_buf(),
+        roles: vec![Role::Download, Role::Archive],
+        budget: 1 << 40,
+    }];
+    nunatakd::storage::ledger::sync_volumes(&pool, &specs)
+        .await
+        .unwrap();
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT infohash_v2 FROM torrent WHERE infohash_v2 IS NOT NULL ORDER BY infohash_v2 LIMIT 2",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for (hash, state) in hashes.iter().zip(["seeding", "downloading"]) {
+        sqlx::query(
+            "INSERT INTO placement (torrent_id, volume_id, save_path, engine_state)
+             SELECT t.id, (SELECT id FROM volume), '/x', ?2 FROM torrent t WHERE t.infohash_v2 = ?1",
+        )
+        .bind(hash)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let body = openface::heartbeat_body(&pool, &peer, "eu")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body["peer_id"], peer.as_str());
+    assert_eq!(body["region"], "eu");
+    assert_eq!(body["infohashes"], serde_json::json!([hashes[0]]));
+    assert_eq!(body["syncing_infohashes"], serde_json::json!([hashes[1]]));
+
+    Mock::given(method("POST"))
+        .and(path("/api/v1/swarm/heartbeat"))
+        .and(header("content-type", "application/json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"status": "recorded", "matched_entries": 2})),
+        )
+        .mount(&server)
+        .await;
+    assert_eq!(client.heartbeat(&body).await.unwrap(), 2);
+    assert!(
+        !openface::Settings::default().heartbeat,
+        "off unless turned on"
+    );
+}
