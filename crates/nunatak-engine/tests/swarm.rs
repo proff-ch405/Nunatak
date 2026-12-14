@@ -280,6 +280,15 @@ async fn a_magnet_link_fetches_metadata_from_a_peer() {
     )
     .await;
     wait_for_state(&seeder, &torrent, &[TorrentState::Seeding]).await;
+    for _ in 0..2 {
+        seeder
+            .request(Command::AddTracker {
+                torrent: torrent.clone(),
+                url: "http://127.0.0.1:9/announce".into(),
+            })
+            .await
+            .unwrap();
+    }
 
     let (leecher, _) = start(&fx.root.join("leecher-state")).await;
     let magnet = format!("magnet:?xt=urn:btmh:1220{torrent}&dn=set");
@@ -344,6 +353,24 @@ async fn bad_requests_get_errors_not_crashes() {
         engine
             .request(Command::Pause {
                 torrent: "00".into(),
+            })
+            .await,
+    );
+    assert!(e.contains("no such torrent"), "{e}");
+    let e = expect_err(
+        engine
+            .request(Command::AddTracker {
+                torrent: "00".into(),
+                url: "file:///etc/passwd".into(),
+            })
+            .await,
+    );
+    assert!(e.contains("tracker URL"), "{e}");
+    let e = expect_err(
+        engine
+            .request(Command::AddTracker {
+                torrent: "00".into(),
+                url: "udp://127.0.0.1:1/announce".into(),
             })
             .await,
     );

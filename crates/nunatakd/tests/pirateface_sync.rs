@@ -113,3 +113,86 @@ async fn a_rate_limit_stops_the_sync() {
         .get(0);
     assert_eq!(listings, 0);
 }
+
+// The optional account key
+
+const KEY: &str = "pfct_test_only_0123456789";
+
+#[test]
+fn the_key_is_checked_and_never_shown() {
+    let key = pirateface::Key::new(KEY).unwrap();
+    assert!(!format!("{key:?}").contains("pfct"));
+    assert!(pirateface::Key::new("not a key").is_err());
+    assert!(pirateface::Key::new("pfct_ with space").is_err());
+    // Only Pirate Face itself (or this machine) gets the key.
+    let elsewhere = Client::new("https://pirateface.example.org").unwrap();
+    assert!(elsewhere.with_key(key.clone()).is_err());
+    let plain = Client::new("http://pirateface.co").unwrap();
+    assert!(plain.with_key(key.clone()).is_err());
+    let real = Client::new("https://pirateface.co").unwrap();
+    assert!(real.with_key(key).unwrap().has_key());
+    assert!(pirateface::is_seeding_tracker(
+        "https://t.example:6970/abc/announce"
+    ));
+    assert!(!pirateface::is_seeding_tracker(
+        "https://t.example/abc/announce"
+    ));
+    assert!(!pirateface::is_seeding_tracker(
+        "udp://t.example:6970/abc/announce"
+    ));
+}
+
+#[tokio::test]
+async fn with_a_key_the_seeding_tracker_is_fetched_and_terms_can_be_accepted() {
+    use wiremock::matchers::header;
+    let (server, pool, id, client) = setup().await;
+    assert!(matches!(
+        client.seeding_tracker().await,
+        Err(pirateface::ItemError::NoKey)
+    ));
+    let client = client.with_key(pirateface::Key::new(KEY).unwrap()).unwrap();
+    let bearer = format!("Bearer {KEY}");
+    Mock::given(method("GET"))
+        .and(path("/api/trackers"))
+        .and(header("authorization", bearer.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "udp://tracker.example:1337/announce\nhttp://seed.example:6970/k3y/announce\n",
+        ))
+        .mount(&server)
+        .await;
+    assert_eq!(
+        client.seeding_tracker().await.unwrap().as_deref(),
+        Some("http://seed.example:6970/k3y/announce")
+    );
+
+    // Without accepting, the magnet is withheld.
+    Mock::given(method("GET"))
+        .and(path("/api/torrents"))
+        .and(query_param("repo", "chaoyinshe/EchoVLM"))
+        .and(query_param("accept_terms", "gemma"))
+        .and(header("authorization", bearer.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DETAIL))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/torrents"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("{\"error\":\"terms\"}"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/torrents/{ECHO_V1}.torrent")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(TORRENT))
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        client.detail("chaoyinshe/EchoVLM", None).await,
+        Err(pirateface::ItemError::NeedsTerms)
+    ));
+    let item = client
+        .accept_terms("chaoyinshe/EchoVLM", None, "gemma")
+        .await
+        .unwrap();
+    assert_eq!(item.external_id, ECHO_V2);
+    assert!(item.ready);
+    store::apply_listings(&pool, id, &[item]).await.unwrap();
+}

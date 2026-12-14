@@ -295,6 +295,16 @@ impl<W: Write> Server<W> {
                     .map_err(err)?;
                 Ok(Response::Done)
             }
+            Command::AddTracker { torrent, url } => {
+                if !(url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with("udp://"))
+                {
+                    return Err("a tracker URL starts with http, https or udp".to_owned());
+                }
+                self.engine()?.add_tracker(&torrent, &url).map_err(err)?;
+                Ok(Response::Done)
+            }
             Command::Recheck { torrent } => {
                 self.engine()?.recheck_torrent(&torrent).map_err(err)?;
                 Ok(Response::Done)

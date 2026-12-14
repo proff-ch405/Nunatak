@@ -1,7 +1,13 @@
-import { api, errorText } from "./api";
+import { ApiError, api, errorText } from "./api";
 import type { CatalogRow, Job } from "./types";
 
-export type Notice = { text: string; error: boolean };
+/** A Pirate Face listing whose licence terms must be accepted before it can be downloaded. */
+export interface TermsNeeded {
+  repo: string;
+  files: string[];
+}
+
+export type Notice = { text: string; error: boolean; terms?: TermsNeeded };
 
 export function rowLabel(r: CatalogRow): string {
   return r.subset ? `${r.repo_id} (${r.subset})` : r.repo_id;
@@ -15,7 +21,23 @@ export async function startDownload(r: CatalogRow, files: string[] = []): Promis
     const job = await api<Job>("/acquire", { method: "POST", body });
     return { text: `Queued ${label} as job ${job.id}. Follow it under Jobs.`, error: false };
   } catch (err) {
-    return { text: `${label}: ${errorText(err)}`, error: true };
+    const terms = err instanceof ApiError && err.body?.needs_terms === true ? { repo: r.repo_id, files } : undefined;
+    return { text: `${label}: ${errorText(err)}`, error: true, ...(terms ? { terms } : {}) };
+  }
+}
+
+/** Accepts a licence's terms on Pirate Face for the admin, then downloads the listing it releases. */
+export async function acceptTermsAndDownload(t: TermsNeeded, license: string): Promise<Notice> {
+  try {
+    const got = await api<{ provider: string; external_id: string }>("/pirateface/accept", {
+      method: "POST",
+      body: { repo: t.repo, license, accepted: true },
+    });
+    const body = { provider: got.provider, external_id: got.external_id, ...(t.files.length > 0 ? { files: t.files } : {}) };
+    const job = await api<Job>("/acquire", { method: "POST", body });
+    return { text: `Terms accepted. Queued ${t.repo} as job ${job.id}.`, error: false };
+  } catch (err) {
+    return { text: `${t.repo}: ${errorText(err)}`, error: true };
   }
 }
 

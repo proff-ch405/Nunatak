@@ -131,6 +131,8 @@ pub mod bridge {
         /// `FileRenamed` or `FileRenameFailed` reports the outcome.
         fn rename_file(self: Pin<&mut Engine>, torrent: &str, index: u32, path: &str)
         -> Result<()>;
+        /// Adds a tracker to a torrent; one it has already is left alone.
+        fn add_tracker(self: Pin<&mut Engine>, torrent: &str, url: &str) -> Result<()>;
         fn connect_peer(self: Pin<&mut Engine>, torrent: &str, ip: &str, port: u16) -> Result<()>;
         fn files(self: &Engine, torrent: &str) -> Result<Vec<File>>;
         fn statuses(self: &Engine) -> Vec<Status>;

@@ -1,3 +1,4 @@
+import { Terms } from "../Terms";
 import { useState } from "react";
 import { type Notice, intentWords, rowLabel, startDownload } from "../acquire";
 import { api, errorText } from "../api";
@@ -68,6 +69,7 @@ export function Snapshot({ id }: { id: number }) {
             {notice.text}
           </p>
         )}
+        {notice?.terms && <Terms terms={notice.terms} onNotice={setNotice} />}
         <div className="choices">
           <div>
             <h3>Keep</h3>

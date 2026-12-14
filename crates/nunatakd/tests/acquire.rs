@@ -79,6 +79,7 @@ struct FakeEngine {
     renames: Mutex<Vec<String>>,
     /// What every torrent reports as uploaded since it was added.
     uploaded: Mutex<u64>,
+    trackers: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeEngine {
@@ -340,6 +341,13 @@ impl TorrentEngine for FakeEngine {
                         torrent: MADE.to_owned(),
                         metainfo: base64::engine::general_purpose::STANDARD.encode(info),
                     }
+                }
+                Command::AddTracker { torrent, url } => {
+                    if !self.torrents.lock().unwrap().contains_key(&torrent) {
+                        return Err(EngineError::Refused("no such torrent".into()));
+                    }
+                    self.trackers.lock().unwrap().push((torrent, url));
+                    Response::Done
                 }
                 Command::Recheck { torrent } => {
                     // Like libtorrent: damaged pieces are fetched again.
@@ -2307,4 +2315,22 @@ async fn uploads_add_up_across_engine_restarts_and_downloads_count_as_usage() {
         .await
         .unwrap();
     assert!(held[0].signals.usage > 0.0);
+}
+
+#[tokio::test]
+async fn the_seeding_tracker_goes_on_pirate_face_torrents() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
+    assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
+    let url = "http://seed.example:6970/k3y/announce";
+    let sent = nunatakd::providers::pirateface_account::add_tracker_to_held(&s.state, url)
+        .await
+        .unwrap();
+    assert_eq!(sent, 1);
+    assert_eq!(
+        s.engine.trackers.lock().unwrap().clone(),
+        vec![(V2.to_owned(), url.to_owned())]
+    );
 }

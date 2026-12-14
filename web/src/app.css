@@ -617,3 +617,15 @@ ul.plain {
 ul.plain > li {
   padding: 0.2rem 0;
 }
+
+.terms {
+  display: grid;
+  gap: 0.5rem;
+  max-width: 40rem;
+}
+
+.terms label.check {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}

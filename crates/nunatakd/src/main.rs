@@ -118,8 +118,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Pirate Face sync is turned off in the config file");
     }
     if file.pirateface.enabled {
-        match nunatakd::providers::pirateface::Client::new(&file.pirateface.url) {
-            Ok(client) => state = state.with_pirateface(client),
+        // Optional, from the environment only, and never logged.
+        let key = nunatakd::providers::pirateface::Key::from_env();
+        match nunatakd::providers::pirateface::Client::new(&file.pirateface.url).and_then(|c| {
+            match key {
+                Some(k) => c.with_key(k),
+                None => Ok(c),
+            }
+        }) {
+            Ok(client) => {
+                if client.has_key() {
+                    tracing::info!("Pirate Face: using the account key from the environment");
+                }
+                state = state.with_pirateface(client);
+            }
             Err(e) => tracing::error!("Pirate Face: {e}"),
         }
         if file.pirateface.index && engine.is_some() {
@@ -139,6 +151,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("cannot read saved settings: {e}"))?;
     nunatakd::jobs::seeding::spawn(&state);
     nunatakd::stats::spawn(&state);
+    nunatakd::providers::pirateface_account::spawn(&state);
     nunatakd::storage::pressure::spawn(&state, file.backpressure);
     tokio::spawn(nunatakd::scrub::run(state.clone(), file.verify.clone()));
     nunatakd::planner::load_saved(&state)

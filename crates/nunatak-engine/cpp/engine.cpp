@@ -76,6 +76,10 @@ lt::settings_pack make_settings(const SessionConfig& c) {
   pack.set_bool(lt::settings_pack::enable_natpmp, c.natpmp);
   pack.set_int(lt::settings_pack::download_rate_limit, std::max(c.download_rate_limit, 0));
   pack.set_int(lt::settings_pack::upload_rate_limit, std::max(c.upload_rate_limit, 0));
+  // Announce to every tracker, not only the first that answers, so an
+  // account's seeding tracker beside a site's public ones is reached.
+  pack.set_bool(lt::settings_pack::announce_to_all_trackers, true);
+  pack.set_bool(lt::settings_pack::announce_to_all_tiers, true);
   if (c.connections_limit > 0) {
     pack.set_int(lt::settings_pack::connections_limit, c.connections_limit);
   }
@@ -281,6 +285,18 @@ void Engine::rename_file(rust::Str torrent, std::uint32_t index, rust::Str path)
     throw std::out_of_range("no such file index");
   }
   h.rename_file(lt::file_index_t(static_cast<int>(index)), std::string(path));
+}
+
+void Engine::add_tracker(rust::Str torrent, rust::Str url) {
+  const lt::torrent_handle& h = find(torrent);
+  const std::string u(url);
+  for (const lt::announce_entry& e : h.trackers()) {
+    if (e.url == u) return;
+  }
+  lt::announce_entry entry(u);
+  // A tier of its own, so it is announced to alongside the others.
+  entry.tier = 0;
+  h.add_tracker(entry);
 }
 
 void Engine::connect_peer(rust::Str torrent, rust::Str ip, std::uint16_t port) {

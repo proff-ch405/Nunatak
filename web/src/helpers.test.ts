@@ -101,3 +101,19 @@ describe("moveText", () => {
     expect(moveText(m("running", { bytes_total: 200, bytes_done: 50 }))).toMatch(/^25% of /);
   });
 });
+
+describe("startDownload", () => {
+  it("says when licence terms must be accepted first", async () => {
+    const { vi } = await import("vitest");
+    const { startDownload } = await import("./acquire");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "terms first", needs_terms: true }), { status: 403 })),
+    );
+    const row = { provider: "pirateface", external_id: "x", repo_id: "org/model", subset: null } as never;
+    const n = await startDownload(row, ["a.bin"]);
+    expect(n.error).toBe(true);
+    expect(n.terms).toEqual({ repo: "org/model", files: ["a.bin"] });
+    vi.unstubAllGlobals();
+  });
+});

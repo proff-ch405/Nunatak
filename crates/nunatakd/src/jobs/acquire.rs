@@ -62,6 +62,10 @@ pub enum AcquireError {
     Held,
     #[error("{0}")]
     BadSelection(String),
+    /// Pirate Face withholds the magnet until the licence's terms are
+    /// accepted, which only the admin can do.
+    #[error("Pirate Face releases this model only after its licence terms are accepted")]
+    NeedsTerms { repo: String },
     #[error(transparent)]
     Job(#[from] JobError),
 }
@@ -175,7 +179,14 @@ pub async fn create(
                     &req.external_id,
                 )
                 .await
-                .map_err(|e| AcquireError::Details(e.to_string()))?
+                .map_err(|e| match e {
+                    crate::providers::pirateface::ItemError::NeedsTerms => {
+                        AcquireError::NeedsTerms {
+                            repo: req.external_id.clone(),
+                        }
+                    }
+                    e => AcquireError::Details(e.to_string()),
+                })?
             }
             _ => false,
         };

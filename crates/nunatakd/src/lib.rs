@@ -70,6 +70,8 @@ pub struct AppState {
     pub backpressure: storage::pressure::Settings,
     /// Rates and the active seeding set, changeable from the web UI.
     pub transfers: Arc<settings::TransferSettings>,
+    /// The Pirate Face account's seeding tracker, when a key is set.
+    pub pirateface_tracker: providers::pirateface_account::Tracker,
 }
 
 impl AppState {
@@ -91,6 +93,7 @@ impl AppState {
             engine_control: None,
             backpressure: storage::pressure::Settings::default(),
             transfers: Arc::new(settings::TransferSettings::default()),
+            pirateface_tracker: Default::default(),
         }
     }
 
@@ -303,6 +306,12 @@ async fn acquire(
             auth::error(StatusCode::BAD_REQUEST, e.to_string())
         }
         Err(e @ AcquireError::Details(_)) => auth::error(StatusCode::BAD_GATEWAY, e.to_string()),
+        // The web UI offers to accept the terms when it sees `needs_terms`.
+        Err(e @ AcquireError::NeedsTerms { .. }) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": e.to_string(), "needs_terms": true })),
+        )
+            .into_response(),
         Err(AcquireError::Job(e)) => job_error(e),
     }
 }
@@ -461,6 +470,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .merge(admin::routes())
         .merge(settings::routes())
         .merge(stats::routes())
+        .merge(providers::pirateface_account::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin,

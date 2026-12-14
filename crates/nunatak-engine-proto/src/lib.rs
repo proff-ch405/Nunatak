@@ -80,6 +80,13 @@ pub enum Command {
         index: u32,
         path: String,
     },
+    /// Adds a tracker to a torrent, on top of those it has. Adding one it
+    /// already has does nothing. The URL can hold an account key (Pirate
+    /// Face's seeding tracker), so it is never logged on either side.
+    AddTracker {
+        torrent: String,
+        url: String,
+    },
     /// Connects to a peer directly, without waiting for trackers or the DHT.
     ConnectPeer {
         torrent: String,

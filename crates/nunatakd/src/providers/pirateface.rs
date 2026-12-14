@@ -14,6 +14,18 @@
 //! Pirate Face's web seeds redirect to Hugging Face links that expire after
 //! an hour, so they are dropped. Files missing from the swarm are fetched
 //! from Hugging Face directly instead.
+//!
+//! **The account key** is optional and read only from `PIRATEFACE_KEY`. It
+//! is sent only to Pirate Face itself (or a loopback address, for tests),
+//! without following redirects, and never logged. With it, Nunatak can:
+//!
+//! - fetch the account's seeding tracker (`/api/trackers`, last line) and
+//!   add it to the Pirate Face torrents it seeds, so seeding counts for the
+//!   account. The tracker URL holds the key and is never logged either;
+//! - fetch a magnet whose licence needs its terms accepted, with
+//!   `&accept_terms=<licence>`, once the admin has accepted them in the web
+//!   UI. Pirate Face records the acceptance. Nunatak never accepts terms on
+//!   its own.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -238,6 +250,19 @@ pub struct Detail {
     pub magnet: Option<String>,
 }
 
+/// A licence from `/api/licenses`.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TermsLicense {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub accept_first: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DetailFile {
     pub path: String,
@@ -249,21 +274,190 @@ pub struct Quant {
     pub quant: String,
 }
 
+/// The environment variable the account key is read from.
+pub const KEY_ENV: &str = "PIRATEFACE_KEY";
+
+/// A Pirate Face account key. Never shown: `Debug` prints a placeholder.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Key(String);
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Key(hidden)")
+    }
+}
+
+impl Key {
+    /// Checks the key's form: it starts with `pfct_` and has no spaces.
+    pub fn new(key: &str) -> Result<Self, String> {
+        let key = key.trim();
+        if !key.starts_with("pfct_") || key.len() < 10 || key.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "{KEY_ENV} does not look like a Pirate Face key (pfct_...)"
+            ));
+        }
+        Ok(Self(key.to_owned()))
+    }
+
+    /// The key from `PIRATEFACE_KEY`, if set. A malformed one is ignored
+    /// with a warning that does not show it.
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var(KEY_ENV)
+            .ok()
+            .filter(|k| !k.trim().is_empty())?;
+        match Self::new(&raw) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                tracing::warn!("{e}; carrying on without it");
+                None
+            }
+        }
+    }
+}
+
+/// Hosts the key may be sent to: Pirate Face, or this machine for tests.
+fn key_host_allowed(url: &Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("pirateface.co" | "127.0.0.1" | "localhost" | "[::1]")
+    ) && (url.scheme() == "https" || url.host_str() != Some("pirateface.co"))
+}
+
+/// The form of a seeding tracker, as `pf` checks it.
+pub fn is_seeding_tracker(url: &str) -> bool {
+    let Ok(u) = Url::parse(url) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https")
+        && u.port() == Some(6970)
+        && u.path().ends_with("/announce")
+        && u.path().len() > "/announce".len()
+        && !url.contains(char::is_whitespace)
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// For requests that carry the key: never follows a redirect.
+    keyed: reqwest::Client,
     base: Url,
     gap: Duration,
+    key: Option<Key>,
 }
 
 impl Client {
     pub fn new(base_url: &str) -> Result<Self, String> {
         let base = Url::parse(base_url).map_err(|e| format!("bad URL {base_url:?}: {e}"))?;
+        let keyed = reqwest::Client::builder()
+            .user_agent(concat!("nunatak/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             http: http::client().map_err(|e| e.to_string())?,
+            keyed,
             base,
             gap: REQUEST_GAP,
+            key: None,
         })
+    }
+
+    /// Uses the account key, if the client talks to Pirate Face itself.
+    pub fn with_key(mut self, key: Key) -> Result<Self, String> {
+        if !key_host_allowed(&self.base) {
+            return Err(format!(
+                "the Pirate Face key is only sent to https://pirateface.co, not {}",
+                self.base.host_str().unwrap_or("this URL")
+            ));
+        }
+        self.key = Some(key);
+        Ok(self)
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
+    fn keyed_get(&self, url: Url) -> Result<reqwest::RequestBuilder, ItemError> {
+        let key = self.key.as_ref().ok_or(ItemError::NoKey)?;
+        Ok(self.keyed.get(url).bearer_auth(&key.0))
+    }
+
+    /// The account's seeding tracker: the last line of `/api/trackers`, if
+    /// it has the expected form. Never log what this returns.
+    pub async fn seeding_tracker(&self) -> Result<Option<String>, ItemError> {
+        let req = self.keyed_get(self.url("/api/trackers"))?;
+        let (body, _) = http::read(req, 1 << 20).await?;
+        let text = String::from_utf8_lossy(&body);
+        Ok(text
+            .split_whitespace()
+            .last()
+            .filter(|t| is_seeding_tracker(t))
+            .map(str::to_owned))
+    }
+
+    /// Licences whose terms must be accepted before Pirate Face releases a
+    /// magnet (`acceptFirst` in `/api/licenses`).
+    pub async fn terms_licenses(&self) -> Result<Vec<TermsLicense>, ItemError> {
+        #[derive(Deserialize)]
+        struct All {
+            #[serde(default)]
+            licenses: Vec<TermsLicense>,
+        }
+        let (body, _) = http::read(self.http.get(self.url("/api/licenses")), 4 << 20).await?;
+        let all: All = serde_json::from_slice(&body)
+            .map_err(|e| ItemError::Invalid(format!("licences: {e}")))?;
+        Ok(all
+            .licenses
+            .into_iter()
+            .filter(|l| l.accept_first)
+            .collect())
+    }
+
+    /// Accepts a licence's terms for one repository (and quant) on the
+    /// admin's behalf and returns the listing Pirate Face then releases.
+    /// Only call this after the admin accepted the terms in the web UI.
+    pub async fn accept_terms(
+        &self,
+        repo: &str,
+        quant: Option<&str>,
+        license: &str,
+    ) -> Result<CatalogItem, ItemError> {
+        let mut url = self.url("/api/torrents");
+        url.query_pairs_mut().append_pair("repo", repo);
+        if let Some(q) = quant {
+            url.query_pairs_mut().append_pair("quant", q);
+        }
+        url.query_pairs_mut().append_pair("accept_terms", license);
+        let (body, _) = http::read(self.keyed_get(url)?, MAX_DETAIL_BYTES)
+            .await
+            .map_err(terms_error)?;
+        let detail: Detail = serde_json::from_slice(&body)
+            .map_err(|e| ItemError::Invalid(format!("detail: {e}")))?;
+        let magnet = detail
+            .magnet
+            .as_deref()
+            .and_then(parse_magnet)
+            .ok_or_else(|| ItemError::Invalid("Pirate Face released no magnet".into()))?;
+        let v1 = magnet
+            .infohash_v1
+            .clone()
+            .or_else(|| detail.infohash.clone())
+            .ok_or_else(|| ItemError::Invalid("no v1 info hash to fetch the torrent by".into()))?;
+        let item = FeedItem {
+            repo: repo.to_owned(),
+            infohash_v1: Some(v1.to_ascii_lowercase()),
+            infohash_v2: magnet.infohash_v2.clone(),
+            magnet: Some(magnet.cleaned.clone()),
+            revision: detail.revision.clone(),
+            size_bytes: None,
+            seeders: detail.seeders,
+        };
+        tokio::time::sleep(self.gap).await;
+        let torrent = self.torrent(&v1.to_ascii_lowercase()).await?;
+        build_item(&item, &detail, &torrent)
     }
 
     /// Changes the pause between requests (tests use none).
@@ -290,7 +484,9 @@ impl Client {
         if let Some(q) = quant {
             url.query_pairs_mut().append_pair("quant", q);
         }
-        let (body, _) = http::read(self.http.get(url), MAX_DETAIL_BYTES).await?;
+        let (body, _) = http::read(self.http.get(url), MAX_DETAIL_BYTES)
+            .await
+            .map_err(terms_error)?;
         serde_json::from_slice(&body).map_err(|e| ItemError::Invalid(format!("detail: {e}")))
     }
 
@@ -351,6 +547,22 @@ pub enum ItemError {
     Fetch(#[from] FetchError),
     #[error("{0}")]
     Invalid(String),
+    /// The licence's terms must be accepted before Pirate Face releases the
+    /// magnet. Only the admin can do that.
+    #[error("Pirate Face releases this model only after its licence terms are accepted")]
+    NeedsTerms,
+    #[error("this needs a Pirate Face key ({KEY_ENV})")]
+    NoKey,
+}
+
+/// A 401 or 403 from `/api/torrents` means terms to accept first.
+fn terms_error(e: FetchError) -> ItemError {
+    match e {
+        FetchError::Status {
+            status: 401 | 403, ..
+        } => ItemError::NeedsTerms,
+        other => ItemError::Fetch(other),
+    }
 }
 
 /// Puts a feed item, its details and its `.torrent` together.

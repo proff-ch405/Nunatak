@@ -1,3 +1,4 @@
+import { Terms } from "../Terms";
 import { useState, type FormEvent } from "react";
 import {
   type Notice,
@@ -301,6 +302,7 @@ export function Catalog() {
           {notice.text}
         </p>
       )}
+      {notice?.terms && <Terms terms={notice.terms} onNotice={setNotice} />}
       <Add onNotice={setNotice} />
       <section className="card wide" aria-labelledby="catalog-heading">
         <h2 id="catalog-heading">Catalog</h2>

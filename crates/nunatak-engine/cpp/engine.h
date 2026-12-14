@@ -40,6 +40,7 @@ class Engine {
   void set_file_priorities(rust::Str torrent, rust::Slice<const std::uint8_t> priorities);
   void set_save_path(rust::Str torrent, rust::Str save_path);
   void rename_file(rust::Str torrent, std::uint32_t index, rust::Str path);
+  void add_tracker(rust::Str torrent, rust::Str url);
   void connect_peer(rust::Str torrent, rust::Str ip, std::uint16_t port);
   rust::Vec<File> files(rust::Str torrent) const;
   rust::Vec<Status> statuses() const;
