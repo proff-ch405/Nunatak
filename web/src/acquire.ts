@@ -39,6 +39,42 @@ export async function addFromHuggingFace(r: RepoLookup): Promise<Notice> {
   }
 }
 
+/** What `POST /imports` takes: exactly one of magnet, torrent (base64) or volume and path. */
+export interface ImportBody {
+  magnet?: string;
+  torrent?: string;
+  volume?: string;
+  path?: string;
+  repo_type?: "model" | "dataset";
+  files?: string[];
+}
+
+/** Adds something no provider lists, and says what happened. */
+export async function addImport(body: ImportBody, label: string): Promise<Notice> {
+  try {
+    const job = await api<Job>("/imports", { method: "POST", body });
+    const how =
+      job.kind === "import"
+        ? body.magnet
+          ? "It fetches the file list first, then downloads."
+          : "It is made into a torrent, then seeded where it is."
+        : "Follow it under Jobs.";
+    return { text: `Queued ${label} as job ${job.id}. ${how}`, error: false };
+  } catch (err) {
+    return { text: `${label}: ${errorText(err)}`, error: true };
+  }
+}
+
+/** A file's bytes as base64, for a .torrent upload. */
+export async function fileBase64(file: Blob): Promise<string> {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 0x8000) {
+    bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
 /** "pin", "follow", "manual" as words for people. */
 export function intentWords(intents: string[]): string {
   const names: Record<string, string> = { pin: "pinned", follow: "followed", manual: "added by hand" };

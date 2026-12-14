@@ -57,6 +57,25 @@ enum Command {
         #[arg(long = "file", value_name = "PATTERN")]
         files: Vec<String>,
     },
+    /// Add what no provider lists: a .torrent file, or files already on a
+    /// volume (made into a torrent and seeded where they are, by hardlink).
+    /// For a magnet link or info hash, use `add`.
+    Import {
+        /// A .torrent file to download.
+        #[arg(long, conflicts_with = "volume")]
+        torrent: Option<std::path::PathBuf>,
+        /// The volume holding PATH.
+        #[arg(long, requires = "path")]
+        volume: Option<String>,
+        /// A folder or file inside the volume, relative to its root.
+        path: Option<String>,
+        /// List it as a dataset rather than a model.
+        #[arg(long)]
+        dataset: bool,
+        /// Only these files of a .torrent. Repeat for more.
+        #[arg(long = "file", value_name = "PATTERN")]
+        files: Vec<String>,
+    },
     /// Torrents held here.
     Torrents,
     /// Jobs, newest first.
@@ -413,6 +432,19 @@ async fn add(
     } else if items.iter().any(|r| r["held"] == true) {
         println!("Already held.");
         snapshot = items.iter().find_map(|r| r["snapshot_id"].as_i64());
+    } else if lookup["kind"] == "torrent" {
+        // A magnet or info hash no catalog lists: look its files up first.
+        let job = api
+            .call(
+                Method::POST,
+                "/imports",
+                Some(json!({"magnet": query, "files": files})),
+            )
+            .await?;
+        println!(
+            "No catalog lists it. Fetching its file list, then downloading it, as job {}.",
+            text(&job["id"])
+        );
     } else {
         return Err(found["note"]
             .as_str()
@@ -542,6 +574,38 @@ async fn run(cli: Cli) -> Result<(), String> {
             follow,
             files,
         } => add(&api, &query, hf, pin, follow, &files).await,
+        Command::Import {
+            torrent,
+            volume,
+            path,
+            dataset,
+            files,
+        } => {
+            use base64::Engine as _;
+            let repo_type = if dataset { "dataset" } else { "model" };
+            let body = match (torrent, volume, path) {
+                (Some(file), None, None) => {
+                    let bytes = std::fs::read(&file)
+                        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+                    json!({
+                        "torrent": base64::engine::general_purpose::STANDARD.encode(bytes),
+                        "repo_type": repo_type,
+                        "files": files,
+                    })
+                }
+                (None, Some(volume), Some(path)) => {
+                    json!({"volume": volume, "path": path, "repo_type": repo_type})
+                }
+                _ => return Err("give --torrent FILE, or --volume NAME PATH".into()),
+            };
+            let job = api.call(Method::POST, "/imports", Some(body)).await?;
+            println!(
+                "Queued as job {} ({}).",
+                text(&job["id"]),
+                text(&job["kind"])
+            );
+            Ok(())
+        }
         Command::Migrate { torrent, to } => {
             let job = api
                 .call(

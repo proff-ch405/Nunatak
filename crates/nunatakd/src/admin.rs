@@ -11,8 +11,13 @@
 //! - `POST /engine/rebuild` with `{"recheck": false}` removes every seeding
 //!   torrent from the engine and adds it back from the database; with
 //!   `recheck` the engine then reads every piece from disk.
+//! - `POST /imports` adds something no provider lists: `{"magnet": ...}`
+//!   (a magnet link or info hash), `{"torrent": <base64 .torrent>}`, or
+//!   `{"volume": "name", "path": "folder"}` for files already on a volume.
+//!   Optional `repo_type` and, except for a path, `files`. Answers with the
+//!   job: an acquire job, or an import job that hands over to one.
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::post};
@@ -20,13 +25,18 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::auth::error;
-use crate::jobs::{self, migrate, verify};
+use crate::jobs::{self, import, migrate, verify};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/migrations", post(migration))
         .route("/verify", post(verify_now))
         .route("/engine/rebuild", post(rebuild))
+        .route(
+            "/imports",
+            // A .torrent for a very large dataset can be several MiB.
+            post(add_import).layer(DefaultBodyLimit::max(64 << 20)),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +138,32 @@ async fn rebuild(State(state): State<AppState>, body: Option<Json<RebuildRequest
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("cannot rebuild the engine: {e}"),
             )
+        }
+    }
+}
+
+async fn add_import(
+    State(state): State<AppState>,
+    Json(req): Json<import::ImportRequest>,
+) -> Response {
+    use import::ImportError;
+    use jobs::acquire::AcquireError;
+    match import::create(&state, &req).await {
+        Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
+        Err(e @ (ImportError::Bad(_) | ImportError::Acquire(AcquireError::BadSelection(_)))) => {
+            error(StatusCode::BAD_REQUEST, e.to_string())
+        }
+        Err(
+            e @ (ImportError::Busy
+            | ImportError::Acquire(AcquireError::Held)
+            | ImportError::Acquire(AcquireError::Job(jobs::JobError::Busy))),
+        ) => error(StatusCode::CONFLICT, e.to_string()),
+        Err(e @ ImportError::Acquire(AcquireError::NotReady | AcquireError::Details(_))) => {
+            error(StatusCode::BAD_GATEWAY, e.to_string())
+        }
+        Err(e) => {
+            tracing::error!("cannot add: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "cannot add it")
         }
     }
 }

@@ -592,3 +592,18 @@ input[type="checkbox"] {
 .grid > * {
   min-width: 0;
 }
+
+/* Adding a .torrent file or files on a volume. */
+details.import {
+  margin-top: 0.75rem;
+}
+
+details.import > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+details.import > form,
+details.import > label {
+  margin-top: 0.5rem;
+}

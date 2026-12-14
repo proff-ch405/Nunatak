@@ -2018,7 +2018,9 @@ async fn a_check_on_request_finds_a_damaged_file_and_the_next_passes() {
     let again = verify::queue_all(&s.state).await.unwrap();
     assert_eq!(again, 1);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let list = jobs::list(&s.state.pool, &Default::default()).await.unwrap();
+    let list = jobs::list(&s.state.pool, &Default::default())
+        .await
+        .unwrap();
     let latest = list.iter().find(|j| j.kind == "verify").unwrap();
     let latest = settle(&s.state, latest.id).await;
     assert_eq!(latest.state, "succeeded", "{latest:?}");
@@ -2093,4 +2095,172 @@ async fn an_engine_rebuild_adds_every_seeding_torrent_back() {
         .await,
         1
     );
+}
+
+// Manual adds
+
+fn import(body: serde_json::Value) -> nunatakd::jobs::import::ImportRequest {
+    serde_json::from_value(body).unwrap()
+}
+
+#[tokio::test]
+async fn a_magnet_no_catalog_lists_is_looked_up_then_downloaded() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let hash = "4".repeat(40);
+    let job = nunatakd::jobs::import::create(
+        &s.state,
+        &import(serde_json::json!({ "magnet": format!("magnet:?xt=urn:btih:{hash}&dn=x") })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(job.kind, "import");
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    let handed = job.progress.unwrap()["acquire_job"].as_i64().unwrap();
+    let acquired = settle(&s.state, handed).await;
+    assert_eq!(acquired.state, "succeeded", "{:?}", acquired.error);
+    // Listed without hashes: the engine's piece check is all there is.
+    assert_eq!(acquired.progress.unwrap()["files_unverified"], 2);
+    let row = sqlx::query(
+        "SELECT s.repo_id, l.size_bytes FROM listing l JOIN provider p ON p.id = l.provider_id
+         JOIN snapshot s ON s.id = l.snapshot_id WHERE p.name = 'manual'",
+    )
+    .fetch_one(&s.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>(0), "manual/model");
+    assert_eq!(row.get::<i64, _>(1), 5008);
+    // Added once for the metadata, once to download.
+    let adds = s.engine.adds.lock().unwrap().clone();
+    assert_eq!(adds.len(), 2);
+    let weights = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(&hash)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(weights).unwrap().len(), 5000);
+}
+
+#[tokio::test]
+async fn a_magnet_a_catalog_lists_uses_that_listing() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let job =
+        nunatakd::jobs::import::create(&s.state, &import(serde_json::json!({ "magnet": V1 })))
+            .await
+            .unwrap();
+    assert_eq!(job.kind, "acquire");
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    assert_eq!(job.progress.unwrap()["files_verified"], 2);
+}
+
+#[tokio::test]
+async fn a_torrent_file_is_listed_and_downloaded() {
+    use base64::Engine as _;
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    let info = "d5:filesld6:lengthi8e4:pathl11:config.jsoneed6:lengthi5000e4:pathl11:weights.bineee4:name5:model12:piece lengthi16384e6:pieces0:e";
+    let torrent = format!("d4:info{info}e");
+    let data = base64::engine::general_purpose::STANDARD.encode(&torrent);
+    let req = import(serde_json::json!({ "torrent": data, "files": ["weights.bin"] }));
+    let job = nunatakd::jobs::import::create(&s.state, &req)
+        .await
+        .unwrap();
+    assert_eq!(job.kind, "acquire");
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    assert_eq!(
+        s.engine.priority_sets.lock().unwrap().clone(),
+        vec![vec![0, 4]]
+    );
+    assert_eq!(
+        scalar(
+            &s.state,
+            "SELECT count(*) FROM torrent WHERE metainfo IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    // The same file again is refused.
+    assert!(matches!(
+        nunatakd::jobs::import::create(&s.state, &req).await,
+        Err(nunatakd::jobs::import::ImportError::Acquire(
+            acquire::AcquireError::Held
+        ))
+    ));
+    let bad = import(serde_json::json!({ "torrent": "bm90IGEgdG9ycmVudA==" }));
+    assert!(matches!(
+        nunatakd::jobs::import::create(&s.state, &bad).await,
+        Err(nunatakd::jobs::import::ImportError::Bad(_))
+    ));
+}
+
+#[tokio::test]
+async fn files_on_a_volume_are_made_into_a_torrent_and_seeded_in_place() {
+    let s = setup(1_000_000, content(), &listed_ok()).await;
+    *s.engine.stalled.lock().unwrap() = true;
+    let folder = s.volume.path().join("drop/model");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("config.json"), b"{\"a\": 1}").unwrap();
+    std::fs::write(folder.join("weights.bin"), vec![7u8; 5000]).unwrap();
+
+    for (body, why) in [
+        (
+            serde_json::json!({"volume": "main", "path": "../x"}),
+            "leaves the volume",
+        ),
+        (
+            serde_json::json!({"volume": "main", "path": "nunatak/torrents"}),
+            "own folder",
+        ),
+        (
+            serde_json::json!({"volume": "nope", "path": "drop"}),
+            "no such volume",
+        ),
+        (
+            serde_json::json!({"volume": "main", "path": "drop/none"}),
+            "missing",
+        ),
+        (
+            serde_json::json!({"volume": "main", "path": "drop", "magnet": V1}),
+            "two sources",
+        ),
+    ] {
+        assert!(
+            matches!(
+                nunatakd::jobs::import::create(&s.state, &import(body)).await,
+                Err(nunatakd::jobs::import::ImportError::Bad(_))
+            ),
+            "{why}"
+        );
+    }
+
+    let req = import(serde_json::json!({"volume": "main", "path": "drop/model"}));
+    let job = nunatakd::jobs::import::create(&s.state, &req)
+        .await
+        .unwrap();
+    let job = settle(&s.state, job.id).await;
+    assert_eq!(job.state, "succeeded", "{:?}", job.error);
+    let handed = job.progress.unwrap()["acquire_job"].as_i64().unwrap();
+    let acquired = settle(&s.state, handed).await;
+    assert_eq!(acquired.state, "succeeded", "{:?}", acquired.error);
+    assert_eq!(acquired.progress.unwrap()["files_verified"], 2);
+
+    // Linked, not moved: the originals stay.
+    let placed = s
+        .volume
+        .path()
+        .join("nunatak/torrents")
+        .join(MADE)
+        .join("model/weights.bin");
+    assert_eq!(std::fs::read(&placed).unwrap(), vec![7u8; 5000]);
+    assert!(folder.join("weights.bin").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(
+            std::fs::metadata(&placed).unwrap().ino(),
+            std::fs::metadata(folder.join("weights.bin")).unwrap().ino()
+        );
+    }
 }

@@ -1,8 +1,17 @@
 import { useState, type FormEvent } from "react";
-import { type Notice, type RepoLookup, addFromHuggingFace, intentWords, rowLabel, startDownload } from "../acquire";
+import {
+  type Notice,
+  type RepoLookup,
+  addFromHuggingFace,
+  addImport,
+  fileBase64,
+  intentWords,
+  rowLabel,
+  startDownload,
+} from "../acquire";
 import { api, errorText } from "../api";
 import { bytes } from "../format";
-import type { CatalogPage, CatalogRow, Found, Provider } from "../types";
+import type { CatalogPage, CatalogRow, Found, Provider, Storage } from "../types";
 import { useLoad } from "../useLoad";
 
 const PAGE = 50;
@@ -89,6 +98,101 @@ function HuggingFace({ repo, onNotice }: { repo: RepoLookup; onNotice: (n: Notic
   );
 }
 
+/** Offers to look up a magnet or info hash no catalog lists. */
+function Unlisted({ magnet, onNotice }: { magnet: string; onNotice: (n: Notice) => void }) {
+  const [busy, setBusy] = useState(false);
+  const add = async () => {
+    setBusy(true);
+    onNotice(await addImport({ magnet }, "the torrent"));
+    setBusy(false);
+  };
+  return (
+    <p className="row-head">
+      <span className="muted">
+        No catalog lists this torrent. Nunatak can ask its peers for the file list, then download it.
+      </span>
+      <button type="button" className="small-button" disabled={busy} onClick={() => void add()}>
+        Download this torrent
+      </button>
+    </p>
+  );
+}
+
+/** Adds a .torrent file, or files already on a volume. */
+function Import({ onNotice }: { onNotice: (n: Notice) => void }) {
+  const storage = useLoad((s) => api<Storage>("/storage", { signal: s }));
+  const volumes = storage.data?.volumes ?? [];
+  const [kind, setKind] = useState<"model" | "dataset">("model");
+  const [file, setFile] = useState<File | null>(null);
+  const [volume, setVolume] = useState("");
+  const [path, setPath] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const sendTorrent = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!file) return;
+    setBusy(true);
+    const torrent = await fileBase64(file);
+    onNotice(await addImport({ torrent, repo_type: kind }, file.name));
+    setBusy(false);
+  };
+  const sendPath = async (e: FormEvent) => {
+    e.preventDefault();
+    const v = volume || volumes[0]?.name;
+    if (!v || !path.trim()) return;
+    setBusy(true);
+    onNotice(await addImport({ volume: v, path: path.trim(), repo_type: kind }, path.trim()));
+    setBusy(false);
+  };
+
+  return (
+    <details className="import">
+      <summary>Add a .torrent file or files already on a volume</summary>
+      <label>
+        List it as a{" "}
+        <select value={kind} onChange={(e) => setKind(e.target.value as "model" | "dataset")}>
+          <option value="model">model</option>
+          <option value="dataset">dataset</option>
+        </select>
+      </label>
+      <form className="inline" onSubmit={(e) => void sendTorrent(e)}>
+        <input
+          type="file"
+          accept=".torrent,application/x-bittorrent"
+          aria-label=".torrent file"
+          onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+        />
+        <button type="submit" disabled={busy || !file}>
+          Download it
+        </button>
+      </form>
+      <form className="inline" onSubmit={(e) => void sendPath(e)}>
+        <select aria-label="Volume" value={volume} onChange={(e) => setVolume(e.target.value)}>
+          {volumes.map((v) => (
+            <option key={v.name} value={v.name}>
+              {v.name}
+            </option>
+          ))}
+        </select>
+        <input
+          className="grow"
+          placeholder="Folder inside the volume, such as imports/my-model"
+          aria-label="Folder inside the volume"
+          value={path}
+          onChange={(e) => setPath(e.target.value)}
+        />
+        <button type="submit" disabled={busy || volumes.length === 0}>
+          Seed it
+        </button>
+      </form>
+      <p className="muted">
+        Files on a volume are hardlinked into Nunatak&apos;s folder and seeded; the originals stay where they are.
+        They must be on the same filesystem as the volume.
+      </p>
+    </details>
+  );
+}
+
 /** Finds what a pasted repository, URL, magnet link or hash matches. */
 function Add({ onNotice }: { onNotice: (n: Notice) => void }) {
   const [input, setInput] = useState("");
@@ -132,6 +236,10 @@ function Add({ onNotice }: { onNotice: (n: Notice) => void }) {
       {found?.lookup.kind === "repository" && (
         <HuggingFace repo={found.lookup as unknown as RepoLookup} onNotice={onNotice} />
       )}
+      {found?.lookup.kind === "torrent" && found.items.length === 0 && (
+        <Unlisted magnet={input.trim()} onNotice={onNotice} />
+      )}
+      <Import onNotice={onNotice} />
     </section>
   );
 }

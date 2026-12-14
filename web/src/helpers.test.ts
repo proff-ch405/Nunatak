@@ -3,6 +3,7 @@ import { bytes, percent, words } from "./format";
 import { buildTree, folders } from "./views/Torrents";
 import { doneBytes, summary } from "./views/Jobs";
 import { detailText } from "./views/Audit";
+import { fileBase64 } from "./acquire";
 import { intentWords } from "./acquire";
 import type { Job } from "./types";
 
@@ -79,5 +80,12 @@ describe("buildTree", () => {
     expect(onnx.size).toBe(150);
     expect(onnx.files).toBe(2);
     expect(onnx.dirs.get("fp16")!.leaves.length).toBe(1);
+  });
+});
+
+describe("fileBase64", () => {
+  it("encodes bytes, including ones above 127", async () => {
+    const blob = new Blob([new Uint8Array([0, 255, 100, 58])]);
+    expect(await fileBase64(blob)).toBe("AP9kOg==");
   });
 });

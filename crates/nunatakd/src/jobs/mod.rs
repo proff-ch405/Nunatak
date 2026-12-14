@@ -11,6 +11,7 @@ pub mod crossseed;
 pub mod fallback;
 pub mod hash;
 pub mod hfadd;
+pub mod import;
 pub mod migrate;
 pub mod rolling;
 pub mod seeding;
@@ -285,6 +286,7 @@ async fn drive_once(state: &AppState, id: i64) -> bool {
             migrate::KIND => migrate::step(state, id).await,
             hfadd::KIND => hfadd::step(state, id).await,
             verify::KIND => verify::step(state, id).await,
+            import::KIND => import::step(state, id).await,
             other => Err(StepError::Fail(format!("unknown job kind {other:?}"))),
         };
         match result {
@@ -319,6 +321,7 @@ async fn clean_up(state: &AppState, kind: &str, id: i64) {
         acquire::KIND => acquire::clean_up(state, id).await,
         migrate::KIND => migrate::clean_up(state, id).await,
         hfadd::KIND => hfadd::clean_up(state, id).await,
+        import::KIND => import::clean_up(state, id).await,
         _ => {}
     }
 }
