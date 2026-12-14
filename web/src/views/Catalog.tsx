@@ -54,47 +54,53 @@ export function Catalog() {
       <p className="muted small">
         {total.toLocaleString()} listings{q && ` matching "${q}"`}
       </p>
-      <table>
-        <thead>
-          <tr>
-            <th>Repository</th>
-            <th>Provider</th>
-            <th className="num">Tier</th>
-            <th className="num">Seeders</th>
-            <th className="num">Size</th>
-            <th>
-              <span className="visually-hidden">Action</span>
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {page.data?.items.map((r) => {
-            const label = r.subset ? `${r.repo_id} (${r.subset})` : r.repo_id;
-            return (
-              <tr key={`${r.provider}/${r.external_id}`}>
-                <td>
-                  <span className="repo">{label}</span>
-                  <span className="muted small block">
-                    {r.repo_type}
-                    {r.license && ` · ${r.license}`}
-                    {r.health && ` · ${r.health}`}
-                    {r.security_status && r.security_status !== "safe" && ` · security: ${r.security_status}`}
-                  </span>
-                </td>
-                <td>{r.provider}</td>
-                <td className="num">{r.tier ?? ""}</td>
-                <td className="num">{r.seeders ?? ""}</td>
-                <td className="num">{r.size_bytes != null ? bytes(r.size_bytes) : "unknown"}</td>
-                <td>
-                  <button type="button" className="small-button" onClick={() => void acquire(r.provider, r.external_id, label)}>
-                    Download
-                  </button>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Repository</th>
+              <th>Provider</th>
+              <th className="num">Tier</th>
+              <th className="num">Seeders</th>
+              <th className="num">Size</th>
+              <th>
+                <span className="visually-hidden">Action</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {page.data?.items.map((r) => {
+              const label = r.subset ? `${r.repo_id} (${r.subset})` : r.repo_id;
+              return (
+                <tr key={`${r.provider}/${r.external_id}`}>
+                  <td>
+                    <span className="repo">{label}</span>
+                    <span className="muted small block">
+                      {r.repo_type}
+                      {r.license && ` · ${r.license}`}
+                      {r.health && ` · ${r.health}`}
+                      {r.security_status && r.security_status !== "safe" && ` · security: ${r.security_status}`}
+                    </span>
+                  </td>
+                  <td>{r.provider}</td>
+                  <td className="num">{r.tier ?? ""}</td>
+                  <td className="num">{r.seeders ?? ""}</td>
+                  <td className="num">{r.size_bytes != null ? bytes(r.size_bytes) : "unknown"}</td>
+                  <td>
+                    {r.held ? (
+                      <span className="muted small">Held</span>
+                    ) : (
+                      <button type="button" className="small-button" onClick={() => void acquire(r.provider, r.external_id, label)}>
+                        Download
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
       <div className="pager">
         <button type="button" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
           Previous

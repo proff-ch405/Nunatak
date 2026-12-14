@@ -65,6 +65,8 @@ export interface CatalogRow {
   file_count: number | null;
   ready: boolean;
   security_status: string | null;
+  /** Already downloaded or seeding here. */
+  held: boolean;
 }
 
 export interface CatalogPage {

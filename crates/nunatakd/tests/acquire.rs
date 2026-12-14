@@ -409,6 +409,13 @@ async fn acquires_verifies_and_seeds() {
     assert_eq!(held[0].state.as_deref(), Some("seeding"));
     assert_eq!(held[0].repo_id.as_deref(), Some("org/model"));
     assert!(held[0].engine.is_some());
+    let page = nunatakd::catalog::query::list(&s.state.pool, &Default::default())
+        .await
+        .unwrap();
+    assert!(
+        page.items.iter().any(|r| r.held),
+        "the catalog marks it held"
+    );
 
     // The same torrent cannot be fetched twice.
     assert!(matches!(
