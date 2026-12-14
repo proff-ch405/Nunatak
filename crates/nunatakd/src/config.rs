@@ -207,6 +207,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_shipped_example_config_parses() {
+        let text = include_str!("../../../deploy/nunatak.example.toml");
+        let file = parse_file(Path::new("nunatak.example.toml"), text).unwrap();
+        assert_eq!(file.volumes.len(), 2);
+    }
+
+    #[test]
     fn defaults_apply_when_unset() {
         let config = Config::from_lookup(|_| None).unwrap();
         assert_eq!(config.bind, DEFAULT_BIND.parse().unwrap());

@@ -1,0 +1,45 @@
+# Example config for the Compose files. Copy to config/nunatak.toml.
+# Every section except [[volume]] is optional; values shown are defaults
+# unless marked CHANGE. Paths are inside the container (DATA_ROOT is /data).
+
+# Two volumes: fast storage for downloads, bulk storage for the archive.
+# Keep both under /data so hardlinks and renames work between them when
+# they share a filesystem. One volume with roles = ["download", "archive"]
+# is the simplest setup.
+[[volume]]
+name = "fast"
+path = "/data/fast"          # CHANGE
+roles = ["download"]
+budget = "800 GB"            # CHANGE
+
+[[volume]]
+name = "bulk"
+path = "/data/bulk"          # CHANGE
+roles = ["archive"]
+budget = "20 TB"             # CHANGE
+
+[openface]
+enabled = true
+interval_minutes = 60
+
+[pirateface]
+enabled = true
+interval_hours = 6
+index = true
+
+[engine]
+listen_port = 6881
+upload_rate_limit = 0        # per second, such as "20 MB"; 0 means no limit
+
+# Only with compose.yaml (gluetun). Remove this section otherwise.
+[vpn]
+gluetun_url = "http://127.0.0.1:8000"
+follow_forwarded_port = true
+
+[planner]
+mode = "dry_run"             # "on" lets the planner download and remove by itself
+strategy = "balanced"
+
+[huggingface]
+fallback = true
+stall_minutes = 30

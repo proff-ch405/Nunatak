@@ -73,6 +73,10 @@ Then open http://localhost:8080. The health check is at http://localhost:8080/he
 
 To download a listing, send `POST /api/v1/acquire` with `{"provider": "...", "external_id": "..."}` as the catalog shows them. That creates a job; follow it at `/api/v1/jobs/{id}`, and cancel or retry it with `POST /api/v1/jobs/{id}/cancel` or `/retry`. `/api/v1/jobs` lists jobs (filter: `state`) and `/api/v1/torrents` lists what Nunatak holds, with live figures from the engine. A job that fails or is cancelled removes its partial download.
 
+## Running with Docker Compose
+
+`deploy/` has two Compose files: `compose.yaml` runs Nunatak inside a gluetun VPN container, and `compose.novpn.yaml` runs it on its own. Copy `env.example` to `.env` and `nunatak.example.toml` to `config/nunatak.toml` next to them, fill in the values marked CHANGE, then run `docker compose up -d` (or `docker compose -f compose.novpn.yaml up -d`). With gluetun, also copy `gluetun-auth.example.toml` to `gluetun/auth/config.toml` and set its key. `.env` holds secrets: never commit it. See [docs/deployment.md](docs/deployment.md) for storage and VPN advice.
+
 ## Logging in
 
 Nunatak has one admin account. On first start there is no password: the daemon logs a one-time setup code, for example with `docker logs nunatak`:

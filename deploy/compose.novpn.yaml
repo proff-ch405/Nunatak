@@ -1,0 +1,26 @@
+# Nunatak without a VPN. See compose.yaml for the gluetun version.
+#
+#   cp nunatak.example.toml config/nunatak.toml   # then edit volumes
+#   cp env.example .env                            # DATA_ROOT is enough
+#   docker compose -f compose.novpn.yaml up -d
+
+name: nunatak
+
+services:
+  nunatak:
+    image: ${NUNATAK_IMAGE:-nunatak:local}
+    build: ..
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      NUNATAK_COOKIE_SECURE: ${NUNATAK_COOKIE_SECURE:-false}
+    ports:
+      - "${NUNATAK_PORT:-8080}:8080"
+      # BitTorrent peers. Forward this port on your router for incoming peers.
+      - "6881:6881/tcp"
+      - "6881:6881/udp"
+    volumes:
+      - ./config:/var/lib/nunatak
+      - ${DATA_ROOT:?set DATA_ROOT in .env}:/data
+    stop_grace_period: 60s
+    restart: unless-stopped

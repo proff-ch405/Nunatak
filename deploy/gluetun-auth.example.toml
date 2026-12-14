@@ -1,0 +1,7 @@
+# gluetun control server access for Nunatak. Copy to
+# gluetun/auth/config.toml and set apikey to GLUETUN_API_KEY from .env.
+[[roles]]
+name = "nunatak"
+routes = ["GET /v1/vpn/status", "GET /v1/portforward"]
+auth = "apikey"
+apikey = "CHANGE-ME"
