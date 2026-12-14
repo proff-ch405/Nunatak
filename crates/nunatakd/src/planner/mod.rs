@@ -83,7 +83,9 @@ pub struct Settings {
     /// are never removed. None protects no tier.
     pub protected_max_tier: Option<i64>,
     /// A candidate replaces held torrents only if it scores at least this
-    /// much more than each of them. Infinity turns swapping off.
+    /// much more than each of them. Infinity turns swapping off; in JSON it
+    /// is written and read as null.
+    #[serde(deserialize_with = "margin_or_never")]
     pub swap_margin: f64,
 }
 
@@ -103,6 +105,10 @@ impl Default for Settings {
             swap_margin: 1.0,
         }
     }
+}
+
+fn margin_or_never<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::INFINITY))
 }
 
 impl Settings {
