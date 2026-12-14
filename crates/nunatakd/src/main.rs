@@ -50,7 +50,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     file.planner.validate()?;
     let mut state = AppState::new(pool, volumes)
         .with_auth(nunatakd::auth::Auth::new(config.cookie_secure))
-        .with_planner(file.planner.clone());
+        .with_planner(file.planner.clone())
+        .with_download_rate(file.downloads.max_rate);
     if file.huggingface.fallback {
         // Only needed for gated repositories whose terms the user accepted
         // on Hugging Face. Never logged.

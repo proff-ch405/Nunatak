@@ -12,7 +12,9 @@ pub mod planner;
 pub mod providers;
 pub mod scrub;
 pub mod storage;
+pub mod throttle;
 pub mod vpn;
+pub mod zipstream;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -54,6 +56,8 @@ pub struct AppState {
     /// Fetches details of Pirate Face listings on demand.
     pub pirateface: Option<Arc<providers::pirateface::Client>>,
     pub vpn: watch::Receiver<vpn::Status>,
+    /// The bandwidth cap shared by client downloads.
+    pub download_throttle: Arc<throttle::Throttle>,
 }
 
 impl AppState {
@@ -70,10 +74,17 @@ impl AppState {
             http_fallback: None,
             pirateface: None,
             vpn: watch::channel(vpn::Status::default()).1,
+            download_throttle: Arc::new(throttle::Throttle::default()),
         }
     }
 
     /// Reports VPN status from `status`.
+    /// Caps client downloads at `bytes_per_second` in total; 0 for none.
+    pub fn with_download_rate(mut self, bytes_per_second: u64) -> Self {
+        self.download_throttle = Arc::new(throttle::Throttle::new(bytes_per_second));
+        self
+    }
+
     pub fn with_vpn(mut self, status: watch::Receiver<vpn::Status>) -> Self {
         self.vpn = status;
         self

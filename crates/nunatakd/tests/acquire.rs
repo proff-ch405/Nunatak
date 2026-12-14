@@ -1186,6 +1186,23 @@ async fn download_tokens_serve_files_with_ranges_until_revoked() {
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(bytes(r).await.len(), 10);
 
+    // The whole selection as one ZIP, of the length it announces.
+    assert_eq!(created["zip"], format!("/dl/{token}/archive.zip"));
+    let r = public(&format!("/dl/{token}/archive.zip"), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "application/zip");
+    let length: usize = r.headers()["content-length"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let zip = bytes(r).await;
+    assert_eq!(zip.len(), length);
+    assert_eq!(&zip[..4], b"PK\x03\x04");
+    assert_eq!(&zip[zip.len() - 22..zip.len() - 18], b"PK\x05\x06");
+
     let r = public(&format!("/dl/{token}/files/../../etc/passwd"), None)
         .await
         .unwrap();

@@ -168,6 +168,8 @@ export interface CreatedToken {
   id: number;
   token: string;
   manifest: string;
+  /** Set when the files fit in one ZIP. */
+  zip: string | null;
   files: number;
   bytes: number;
   expires_at: string;

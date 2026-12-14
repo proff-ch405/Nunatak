@@ -51,3 +51,7 @@ stall_minutes = 30
 enabled = true
 cycle_days = 90              # every file is read once per cycle
 max_read_mib_s = 64
+
+# Downloads to your own computers through download links.
+[downloads]
+max_rate = 0                 # per second for all of them together, such as "30 MB"; 0 means no limit

@@ -228,6 +228,14 @@ With a token:
 
 - `/dl/<token>/manifest.txt` lists every file. `aria2c -i manifest.txt` fetches them all, keeps the folder layout, resumes, and checks each file's SHA-256. `wget -i` also works, without the layout or checks.
 - `/dl/<token>/files/<path>` is one file. Browsers and `curl -C -` can resume it.
+- `/dl/<token>/archive.zip` is every file as one ZIP, when they come to less than 4 GB. It cannot be resumed.
+
+All download links together can be held to a speed, so they do not crowd out seeding:
+
+```toml
+[downloads]
+max_rate = "30 MB"   # per second; 0 (the default) means no limit
+```
 
 The links in the manifest use the address you reached Nunatak on. Behind a reverse proxy, have it pass `X-Forwarded-Host` and `X-Forwarded-Proto`.
 
