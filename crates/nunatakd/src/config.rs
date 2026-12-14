@@ -166,6 +166,8 @@ pub struct FileConfig {
     pub pirateface: pirateface::Settings,
     #[serde(default)]
     pub engine: engine::Settings,
+    #[serde(default)]
+    pub planner: crate::planner::Settings,
 }
 
 /// Reads and checks the config file. A missing file means defaults and no

@@ -47,8 +47,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "no storage volumes are configured"
         );
     }
-    let mut state =
-        AppState::new(pool, volumes).with_auth(nunatakd::auth::Auth::new(config.cookie_secure));
+    file.planner.validate()?;
+    let mut state = AppState::new(pool, volumes)
+        .with_auth(nunatakd::auth::Auth::new(config.cookie_secure))
+        .with_planner(file.planner.clone());
     if let Some(code) = state.auth.prepare(&state.pool).await? {
         tracing::warn!(
             "no admin password is set; open the web UI and enter this setup code with a new password: {code}"
@@ -94,6 +96,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(n) => tracing::info!(jobs = n, "resumed jobs"),
                 Err(e) => tracing::error!("cannot resume jobs: {e}"),
             }
+            nunatakd::planner::run(state).await;
         }
     });
 

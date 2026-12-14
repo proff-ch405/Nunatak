@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod engine;
 pub mod jobs;
+pub mod planner;
 pub mod providers;
 pub mod storage;
 
@@ -43,6 +44,7 @@ pub struct AppState {
     /// The BitTorrent engine the pipelines use.
     pub torrents: Arc<dyn engine::TorrentEngine>,
     pub jobs: Arc<jobs::Runner>,
+    pub planner: Arc<planner::Planner>,
 }
 
 impl AppState {
@@ -55,7 +57,14 @@ impl AppState {
             auth: Arc::new(auth::Auth::new(false)),
             torrents: Arc::new(engine::NoEngine),
             jobs: Arc::new(jobs::Runner::default()),
+            planner: Arc::new(planner::Planner::default()),
         }
+    }
+
+    /// Plans with `settings`.
+    pub fn with_planner(mut self, settings: planner::Settings) -> Self {
+        self.planner = Arc::new(planner::Planner::new(settings));
+        self
     }
 
     /// Sends torrents to `engine`.
@@ -208,7 +217,7 @@ async fn acquire(
     Json(req): Json<jobs::acquire::AcquireRequest>,
 ) -> Response {
     use jobs::acquire::AcquireError;
-    match jobs::acquire::create(&state, &req).await {
+    match jobs::acquire::create(&state, &req, jobs::acquire::Origin::Manual).await {
         Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
         Err(e @ AcquireError::NotFound { .. }) => auth::error(StatusCode::NOT_FOUND, e.to_string()),
         Err(e @ (AcquireError::NotReady | AcquireError::NoTorrent)) => {
@@ -216,6 +225,24 @@ async fn acquire(
         }
         Err(e @ AcquireError::Held) => auth::error(StatusCode::CONFLICT, e.to_string()),
         Err(AcquireError::Job(e)) => job_error(e),
+    }
+}
+
+async fn get_plan(State(state): State<AppState>) -> Response {
+    match state.planner.report().await {
+        Some(report) => Json(report).into_response(),
+        None => auth::error(StatusCode::NOT_FOUND, "no plan has been made yet"),
+    }
+}
+
+async fn run_plan(State(state): State<AppState>) -> Response {
+    match planner::run_once(&state).await {
+        Ok(report) => Json(report).into_response(),
+        Err(e @ planner::PlanError::Off) => auth::error(StatusCode::CONFLICT, e.to_string()),
+        Err(e) => {
+            tracing::error!("planning failed: {e}");
+            auth::error(StatusCode::INTERNAL_SERVER_ERROR, "planning failed")
+        }
     }
 }
 
@@ -306,6 +333,7 @@ pub fn router(web_dir: &Path, state: AppState) -> Router {
         .route("/engine", get(get_engine))
         .route("/acquire", post(acquire))
         .route("/torrents", get(list_torrents))
+        .route("/plan", get(get_plan).post(run_plan))
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/cancel", post(cancel_job))

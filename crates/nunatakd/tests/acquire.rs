@@ -304,7 +304,9 @@ fn listed_ok() -> Vec<(&'static str, &'static [u8])> {
 #[tokio::test]
 async fn acquires_verifies_and_seeds() {
     let s = setup(1_000_000, content(), &listed_ok()).await;
-    let job = acquire::create(&s.state, &request()).await.unwrap();
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
     assert_eq!(job.kind, "acquire");
     let job = settle(&s.state, job.id).await;
     assert_eq!(job.state, "succeeded", "{job:?}");
@@ -367,7 +369,7 @@ async fn acquires_verifies_and_seeds() {
 
     // The same torrent cannot be fetched twice.
     assert!(matches!(
-        acquire::create(&s.state, &request()).await,
+        acquire::create(&s.state, &request(), acquire::Origin::Manual).await,
         Err(acquire::AcquireError::Held)
     ));
 }
@@ -377,7 +379,9 @@ async fn a_file_that_does_not_match_fails_and_is_removed() {
     let mut served = content();
     served[1].1[0] = 8; // one byte differs from what the provider hashed
     let s = setup(1_000_000, served, &listed_ok()).await;
-    let job = acquire::create(&s.state, &request()).await.unwrap();
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
     let job = settle(&s.state, job.id).await;
     assert_eq!(job.state, "failed");
     let error = job.error.unwrap();
@@ -398,7 +402,9 @@ async fn a_file_that_does_not_match_fails_and_is_removed() {
 async fn a_torrent_larger_than_its_listing_is_refused() {
     // The provider lists only config.json, but the torrent holds more.
     let s = setup(1_000_000, content(), &listed_ok()[..1]).await;
-    let job = acquire::create(&s.state, &request()).await.unwrap();
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
     let job = settle(&s.state, job.id).await;
     assert_eq!(job.state, "failed");
     assert!(job.error.unwrap().contains("more than the"));
@@ -411,7 +417,9 @@ async fn files_without_a_published_hash_are_counted_as_unverified() {
         .execute(&s.state.pool)
         .await
         .unwrap();
-    let job = acquire::create(&s.state, &request()).await.unwrap();
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
     let job = settle(&s.state, job.id).await;
     assert_eq!(job.state, "succeeded", "{job:?}");
     let progress = job.progress.unwrap();
@@ -423,7 +431,9 @@ async fn files_without_a_published_hash_are_counted_as_unverified() {
 #[tokio::test]
 async fn a_torrent_larger_than_the_budget_is_refused() {
     let s = setup(1000, content(), &listed_ok()).await;
-    let job = acquire::create(&s.state, &request()).await.unwrap();
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
     let job = settle(&s.state, job.id).await;
     assert_eq!(job.state, "failed");
     assert!(job.error.unwrap().contains("no download volume has room"));
@@ -434,7 +444,9 @@ async fn a_torrent_larger_than_the_budget_is_refused() {
 async fn cancel_removes_a_download_and_retry_starts_again() {
     let s = setup(1_000_000, content(), &listed_ok()).await;
     *s.engine.stalled.lock().unwrap() = true;
-    let job = acquire::create(&s.state, &request()).await.unwrap();
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
     // Wait for the download step.
     for _ in 0..500 {
         let j = jobs::get(&s.state.pool, job.id).await.unwrap();
@@ -452,7 +464,7 @@ async fn cancel_removes_a_download_and_retry_starts_again() {
     );
     // A second request while one is running is refused.
     assert!(matches!(
-        acquire::create(&s.state, &request()).await,
+        acquire::create(&s.state, &request(), acquire::Origin::Manual).await,
         Err(acquire::AcquireError::Held)
     ));
 
@@ -481,7 +493,9 @@ async fn cancel_removes_a_download_and_retry_starts_again() {
 async fn waits_while_the_engine_is_down() {
     let s = setup(1_000_000, content(), &listed_ok()).await;
     *s.engine.up.lock().unwrap() = false;
-    let job = acquire::create(&s.state, &request()).await.unwrap();
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     let waiting = jobs::get(&s.state.pool, job.id).await.unwrap();
     assert_eq!(waiting.state, "running");
@@ -494,7 +508,9 @@ async fn waits_while_the_engine_is_down() {
 #[tokio::test]
 async fn reconcile_restores_seeding_torrents_and_drops_strangers() {
     let s = setup(1_000_000, content(), &listed_ok()).await;
-    let job = acquire::create(&s.state, &request()).await.unwrap();
+    let job = acquire::create(&s.state, &request(), acquire::Origin::Manual)
+        .await
+        .unwrap();
     assert_eq!(settle(&s.state, job.id).await.state, "succeeded");
 
     // The engine forgets everything and picks up a torrent we do not hold.
