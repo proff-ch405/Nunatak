@@ -5,11 +5,14 @@ import { ApiError, api, errorText, setCsrfToken } from "./api";
 import { DaemonStatus } from "./DaemonStatus";
 import { Login } from "./Login";
 import type { AuthStatus } from "./types";
+import { Audit } from "./views/Audit";
 import { Catalog } from "./views/Catalog";
 import { Jobs } from "./views/Jobs";
 import { Links } from "./views/Links";
 import { Overview } from "./views/Overview";
 import { Plan } from "./views/Plan";
+import { Settings } from "./views/Settings";
+import { Snapshot } from "./views/Snapshot";
 import { Torrents } from "./views/Torrents";
 
 const SECTIONS = [
@@ -19,18 +22,26 @@ const SECTIONS = [
   { id: "jobs", label: "Jobs", view: Jobs },
   { id: "plan", label: "Planner", view: Plan },
   { id: "links", label: "Download links", view: Links },
+  { id: "settings", label: "Settings", view: Settings },
+  { id: "audit", label: "Audit log", view: Audit },
 ] as const;
 
 type Auth = { kind: "checking" } | { kind: "error"; message: string } | { kind: "login"; setup: boolean } | { kind: "in" };
 
-function sectionFromHash(): string {
-  const id = window.location.hash.replace(/^#\/?/, "");
-  return SECTIONS.some((s) => s.id === id) ? id : "overview";
+type Route = { section: string; snapshot: number | null };
+
+/** "#/catalog" → catalog; "#/snapshot/12" → the page of snapshot 12, under Catalog. */
+function routeFromHash(): Route {
+  const path = window.location.hash.replace(/^#\/?/, "");
+  const item = /^snapshot\/(\d+)$/.exec(path);
+  if (item) return { section: "catalog", snapshot: Number(item[1]) };
+  return { section: SECTIONS.some((s) => s.id === path) ? path : "overview", snapshot: null };
 }
 
 export function App() {
   const [auth, setAuth] = useState<Auth>({ kind: "checking" });
-  const [section, setSection] = useState(sectionFromHash);
+  const [route, setRoute] = useState(routeFromHash);
+  const section = route.section;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -45,7 +56,10 @@ export function App() {
           setAuth({ kind: "error", message });
         }
       });
-    const onHash = () => setSection(sectionFromHash());
+    const onHash = () => {
+      setRoute(routeFromHash());
+      window.scrollTo(0, 0);
+    };
     window.addEventListener("hashchange", onHash);
     return () => {
       controller.abort();
@@ -73,7 +87,7 @@ export function App() {
         {auth.kind === "in" && (
           <nav aria-label="Sections" className="nav">
             {SECTIONS.map((s) => (
-              <a key={s.id} href={`#/${s.id}`} aria-current={s.id === section ? "page" : undefined}>
+              <a key={s.id} href={`#/${s.id}`} aria-current={s.id === section ? (route.snapshot === null ? "page" : "true") : undefined}>
                 {s.label}
               </a>
             ))}
@@ -104,7 +118,7 @@ export function App() {
             />
           </>
         )}
-        {auth.kind === "in" && <View />}
+        {auth.kind === "in" && (route.snapshot !== null ? <Snapshot key={route.snapshot} id={route.snapshot} /> : <View />)}
       </main>
 
       <footer className="site-footer">

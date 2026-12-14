@@ -72,6 +72,8 @@ describe("App", () => {
           offset: 0,
           items: [
             {
+              snapshot_id: 3,
+              intents: [],
               provider: "openface",
               external_id: "org/model@abc",
               repo_type: "model",
@@ -123,5 +125,54 @@ describe("App", () => {
     render(<App />);
     expect(await screen.findByText(/The daemon did not answer/)).toBeInTheDocument();
     expect(screen.queryByText(/Failed to fetch/)).not.toBeInTheDocument();
+  });
+
+  it("pins a snapshot from its page and browses its folders", async () => {
+    window.location.hash = "#/snapshot/3";
+    let pinned = false;
+    const snapshot = () =>
+      json({
+        id: 3,
+        repo_type: "model",
+        repo_id: "org/model",
+        revision: "abc",
+        license: "mit",
+        first_seen_at: "2026-12-01T00:00:00Z",
+        file_count: 2,
+        total_size: 30,
+        files_held: 0,
+        pinned,
+        manual: false,
+        follow: null,
+        listings: [],
+        held: [],
+        other_revisions: [],
+      });
+    const calls = daemon({
+      "GET /api/v1/auth/status": () => json({ setup_required: false, authenticated: true, csrf_token: "tok" }),
+      "GET /api/v1/snapshots/3": snapshot,
+      "PUT /api/v1/snapshots/3/pin": () => {
+        pinned = true;
+        return snapshot();
+      },
+      "GET /api/v1/snapshots/3/tree": () =>
+        json({
+          path: "",
+          total: 2,
+          offset: 0,
+          entries: [
+            { name: "onnx", path: "onnx", dir: true, size: 28, files: 1, files_held: 0, sha256: null },
+            { name: "config.json", path: "config.json", dir: false, size: 2, files: 1, files_held: 0, sha256: "a".repeat(64) },
+          ],
+        }),
+    });
+    render(<App />);
+    expect(await screen.findByText("org/model")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Pin" }));
+    expect(await screen.findByRole("button", { name: "Unpin" })).toBeInTheDocument();
+    expect(calls.some((c) => c.method === "PUT" && c.url === "/api/v1/snapshots/3/pin")).toBe(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "onnx/" }));
+    await waitFor(() => expect(calls.some((c) => c.url.includes("/tree?path=onnx"))).toBe(true));
   });
 });

@@ -51,6 +51,7 @@ export interface Provider {
 }
 
 export interface CatalogRow {
+  snapshot_id: number | null;
   provider: string;
   external_id: string;
   repo_type: string;
@@ -67,6 +68,8 @@ export interface CatalogRow {
   security_status: string | null;
   /** Already downloaded or seeding here. */
   held: boolean;
+  /** Why the admin wants it kept: "pin", "follow", "manual". */
+  intents: string[];
 }
 
 export interface CatalogPage {
@@ -167,4 +170,97 @@ export interface CreatedToken {
   files: number;
   bytes: number;
   expires_at: string;
+}
+
+export interface Follow {
+  repo_type: string;
+  repo_id: string;
+  auto_fetch: boolean;
+  created_at?: string | null;
+}
+
+export interface SnapshotHeld {
+  torrent_id: number;
+  provider: string | null;
+  subset: string | null;
+  volume: string;
+  engine_state: string | null;
+}
+
+export interface Snapshot {
+  id: number;
+  repo_type: string;
+  repo_id: string;
+  revision: string | null;
+  license: string | null;
+  first_seen_at: string;
+  file_count: number;
+  total_size: number;
+  files_held: number;
+  pinned: boolean;
+  manual: boolean;
+  follow: Follow | null;
+  listings: CatalogRow[];
+  held: SnapshotHeld[];
+  other_revisions: { id: number; revision: string | null; first_seen_at: string; held: boolean }[];
+}
+
+export interface TreeEntry {
+  name: string;
+  path: string;
+  dir: boolean;
+  size: number;
+  files: number;
+  files_held: number;
+  sha256: string | null;
+}
+
+export interface TreePage {
+  path: string;
+  total: number;
+  offset: number;
+  entries: TreeEntry[];
+}
+
+export interface Found {
+  lookup: { kind: "repository" | "torrent" | "hash" } & Record<string, unknown>;
+  items: CatalogRow[];
+  note: string | null;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  actor: string;
+  action: string;
+  target: string | null;
+  detail: unknown;
+}
+
+export interface Weights {
+  tier?: number | null;
+  scarcity?: number | null;
+  intent?: number | null;
+  usage?: number | null;
+  size?: number | null;
+}
+
+export interface PlannerSettings {
+  mode: "off" | "dry_run" | "on";
+  strategy: "endangered-first" | "user-first" | "balanced";
+  weights: Weights;
+  interval_minutes: number;
+  max_active_downloads: number;
+  fill_percent: number;
+  hysteresis_percent: number;
+  min_score: number;
+  allowed_security: string[];
+  protected_max_tier: number | null;
+  swap_margin: number | null;
+}
+
+export interface PlannerSettingsView {
+  settings: PlannerSettings;
+  file: PlannerSettings;
+  saved: boolean;
 }

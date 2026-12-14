@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { bytes, percent, words } from "./format";
 import { folders } from "./views/Torrents";
 import { doneBytes, summary } from "./views/Jobs";
+import { detailText } from "./views/Audit";
+import { intentWords } from "./acquire";
 import type { Job } from "./types";
 
 describe("format", () => {
@@ -50,5 +52,15 @@ describe("job summary", () => {
     const after: Job = { ...job, progress: { ...job.progress, stage: "seed", bytes_done: 2000 } };
     expect(summary(after)).toBe("seed · 2.0 KB of 2.0 KB · 500 B fetched over HTTPS");
     expect(doneBytes(after)).toBe(2000);
+  });
+});
+
+describe("audit and intents", () => {
+  it("shows the plain fields of a detail", () => {
+    expect(detailText({ reason: "over_budget", size: 5, nested: { a: 1 }, error: null })).toBe("reason: over_budget · size: 5");
+    expect(detailText(null)).toBe("");
+  });
+  it("names intents in words", () => {
+    expect(intentWords(["pin", "follow"])).toBe("pinned, followed");
   });
 });
