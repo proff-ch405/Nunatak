@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import lockup from "../../branding/svg/lockup-horizontal.svg";
 import lockupReversed from "../../branding/svg/lockup-horizontal-reversed.svg";
-import { api, errorText, setCsrfToken } from "./api";
+import { ApiError, api, errorText, setCsrfToken } from "./api";
 import { DaemonStatus } from "./DaemonStatus";
 import { Login } from "./Login";
 import type { AuthStatus } from "./types";
@@ -40,7 +40,10 @@ export function App() {
         setAuth(s.authenticated ? { kind: "in" } : { kind: "login", setup: s.setup_required });
       })
       .catch((err: unknown) => {
-        if (!controller.signal.aborted) setAuth({ kind: "error", message: errorText(err) });
+        if (!controller.signal.aborted) {
+          const message = err instanceof ApiError ? `The daemon answered with an error: ${err.message}` : errorText(err);
+          setAuth({ kind: "error", message });
+        }
       });
     const onHash = () => setSection(sectionFromHash());
     window.addEventListener("hashchange", onHash);
@@ -85,7 +88,7 @@ export function App() {
         {auth.kind === "checking" && <p className="muted">Loading…</p>}
         {auth.kind === "error" && (
           <>
-            <p className="error">Cannot reach the daemon: {auth.message}</p>
+            <p className="error">{auth.message}</p>
             <DaemonStatus />
           </>
         )}

@@ -107,29 +107,31 @@ export function Overview() {
       <section className="card wide" aria-labelledby="providers-heading">
         <h2 id="providers-heading">Providers</h2>
         {providers.error && <p className="error">{providers.error}</p>}
-        <table>
-          <thead>
-            <tr>
-              <th>Provider</th>
-              <th className="num">Listings</th>
-              <th>Last sync</th>
-              <th>Last error</th>
-            </tr>
-          </thead>
-          <tbody>
-            {providers.data?.map((p) => (
-              <tr key={p.name}>
-                <td>{p.name}</td>
-                <td className="num">
-                  {p.listings.toLocaleString()}
-                  {p.stale_listings > 0 && <span className="muted"> ({p.stale_listings.toLocaleString()} gone)</span>}
-                </td>
-                <td>{when(p.last_sync_at)}</td>
-                <td>{p.last_error ?? ""}</td>
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Provider</th>
+                <th className="num">Listings</th>
+                <th>Last sync</th>
+                <th>Last error</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {providers.data?.map((p) => (
+                <tr key={p.name}>
+                  <td>{p.name}</td>
+                  <td className="num">
+                    {p.listings.toLocaleString()}
+                    {p.stale_listings > 0 && <span className="muted"> ({p.stale_listings.toLocaleString()} gone)</span>}
+                  </td>
+                  <td className="nowrap">{when(p.last_sync_at)}</td>
+                  <td>{p.last_error ?? ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
         {providers.data?.length === 0 && <p className="muted">No provider has synced yet.</p>}
       </section>
     </div>

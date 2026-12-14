@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { bytes, percent, words } from "./format";
 import { folders } from "./views/Torrents";
-import { summary } from "./views/Jobs";
+import { doneBytes, summary } from "./views/Jobs";
 import type { Job } from "./types";
 
 describe("format", () => {
@@ -45,6 +45,10 @@ describe("job summary", () => {
       created_at: "",
       updated_at: "",
     };
-    expect(summary(job)).toBe("http · 1.0 KB of 2.0 KB · over HTTPS: 500 B");
+    expect(summary(job)).toBe("fetching over HTTPS · 500 B of 2.0 KB");
+    expect(doneBytes(job)).toBe(500);
+    const after: Job = { ...job, progress: { ...job.progress, stage: "seed", bytes_done: 2000 } };
+    expect(summary(after)).toBe("seed · 2.0 KB of 2.0 KB · 500 B fetched over HTTPS");
+    expect(doneBytes(after)).toBe(2000);
   });
 });

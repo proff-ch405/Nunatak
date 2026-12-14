@@ -41,6 +41,8 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   return (await response.json()) as T;
 }
 
+/** A message for people. A request that never got an answer becomes a plain sentence. */
 export function errorText(err: unknown): string {
+  if (err instanceof TypeError) return "The daemon did not answer. Check that it is running and that this page's address points to it.";
   return err instanceof Error ? err.message : String(err);
 }

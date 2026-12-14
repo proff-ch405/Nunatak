@@ -42,6 +42,8 @@ pub struct CatalogRow {
     pub security_status: Option<String>,
     pub stale_count: i64,
     pub infohash_v2: Option<String>,
+    /// One of this listing's torrents is downloaded or seeding here.
+    pub held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -87,7 +89,9 @@ pub async fn list(pool: &SqlitePool, query: &CatalogQuery) -> Result<CatalogPage
         "SELECT p.name AS provider, l.external_id, s.repo_type, s.repo_id, s.revision, l.subset,
                 s.license, l.tier, l.health, l.seeders, l.leechers, l.slice_min_seeders,
                 l.size_bytes, l.file_count, l.ready, l.security_status, l.stale_count,
-                (SELECT t.infohash_v2 FROM torrent t WHERE t.listing_id = l.id LIMIT 1) AS infohash_v2",
+                (SELECT t.infohash_v2 FROM torrent t WHERE t.listing_id = l.id LIMIT 1) AS infohash_v2,
+                EXISTS (SELECT 1 FROM torrent t JOIN placement pl ON pl.torrent_id = t.id
+                        WHERE t.listing_id = l.id) AS held",
         filter!(),
         " ORDER BY s.repo_id, l.subset, l.id LIMIT ?6 OFFSET ?7"
     ))
@@ -122,6 +126,7 @@ pub async fn list(pool: &SqlitePool, query: &CatalogQuery) -> Result<CatalogPage
             security_status: r.get("security_status"),
             stale_count: r.get("stale_count"),
             infohash_v2: r.get("infohash_v2"),
+            held: r.get("held"),
         })
         .collect();
     Ok(CatalogPage {

@@ -85,6 +85,7 @@ describe("App", () => {
               size_bytes: 5_000_000_000,
               file_count: 3,
               ready: true,
+              held: false,
               security_status: "safe",
             },
           ],
@@ -110,5 +111,17 @@ describe("App", () => {
     });
     render(<App />);
     await waitFor(() => expect(screen.getByText("cannot read catalog")).toBeInTheDocument());
+  });
+
+  it("says plainly when the daemon does not answer", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new TypeError("Failed to fetch");
+      }),
+    );
+    render(<App />);
+    expect(await screen.findByText(/The daemon did not answer/)).toBeInTheDocument();
+    expect(screen.queryByText(/Failed to fetch/)).not.toBeInTheDocument();
   });
 });

@@ -351,6 +351,15 @@ summary:focus-visible {
   margin: 0.4rem 0 0;
 }
 
+/* Wide tables scroll inside their card on narrow screens instead of spilling out. */
+.table-scroll {
+  overflow-x: auto;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;

@@ -10,15 +10,21 @@ function num(v: unknown): number {
   return typeof v === "number" ? v : 0;
 }
 
+/** Bytes done for the progress bar: the HTTPS count while fetching over HTTPS. */
+export function doneBytes(job: Job): number {
+  const p = job.progress ?? {};
+  return p.stage === "http" ? num(p.http_bytes) : num(p.bytes_done);
+}
+
 /** One line on where a job is. */
 export function summary(job: Job): string {
   const p = job.progress ?? {};
-  const stage = typeof p.stage === "string" ? words(p.stage) : "";
+  const fetching = p.stage === "http";
+  const stage = fetching ? "fetching over HTTPS" : typeof p.stage === "string" ? words(p.stage) : "";
   const total = num(p.bytes_total);
-  const done = num(p.bytes_done);
   const parts = [stage];
-  if (total > 0 && job.kind === "acquire") parts.push(`${bytes(done)} of ${bytes(total)}`);
-  if (p.http === true) parts.push(`over HTTPS: ${bytes(num(p.http_bytes))}`);
+  if (total > 0 && job.kind === "acquire") parts.push(`${bytes(doneBytes(job))} of ${bytes(total)}`);
+  if (p.http === true && !fetching) parts.push(`${bytes(num(p.http_bytes))} fetched over HTTPS`);
   if (num(p.files_total) > 0 && job.kind === "migrate") parts.push(`${num(p.files_done)} of ${num(p.files_total)} files`);
   return parts.filter(Boolean).join(" · ");
 }
@@ -41,22 +47,25 @@ export function Jobs() {
   return (
     <section className="card wide" aria-labelledby="jobs-heading">
       <h2 id="jobs-heading">Jobs</h2>
-      <label className="inline">
-        Show
-        <select value={state} onChange={(e) => setState(e.target.value)}>
-          {STATES.map((s) => (
-            <option key={s} value={s}>
-              {s ? words(s) : "all"}
-            </option>
-          ))}
-        </select>
-      </label>
+      <div className="inline">
+        <label>
+          Show
+          <select value={state} onChange={(e) => setState(e.target.value)}>
+            {STATES.map((s) => (
+              <option key={s} value={s}>
+                {s ? words(s) : "all"}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       {jobs.error && <p className="error">{jobs.error}</p>}
       {error && <p className="error">{error}</p>}
       <ul className="rows">
         {jobs.data?.map((j) => {
           const p = j.progress ?? {};
           const total = num(p.bytes_total);
+          const done = percent(doneBytes(j), total);
           const label = j.target.external_id ?? (j.torrent_id ? `torrent ${j.torrent_id}` : "");
           return (
             <li key={j.id}>
@@ -79,8 +88,8 @@ export function Jobs() {
                 )}
               </div>
               {j.state === "running" && total > 0 && (
-                <div className="meter" role="progressbar" aria-valuenow={Math.round(percent(num(p.bytes_done), total))} aria-valuemin={0} aria-valuemax={100}>
-                  <span className="meter-used" style={{ width: `${percent(num(p.bytes_done), total)}%` }} />
+                <div className="meter" role="progressbar" aria-valuenow={Math.round(done)} aria-valuemin={0} aria-valuemax={100}>
+                  <span className="meter-used" style={{ width: `${done}%` }} />
                 </div>
               )}
               <p className="muted small">
