@@ -312,6 +312,21 @@ async fn a_magnet_link_fetches_metadata_from_a_peer() {
         fx.b
     );
     file_indexes(&leecher, &torrent).await;
+    // All-time totals, which Nunatak adds up as the contribution. The
+    // engine updates them about once a second.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let down = status(&leecher, &torrent).await.all_time_download;
+        let up = status(&seeder, &torrent).await.all_time_upload;
+        if down >= fx.b.len() as u64 && up > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "totals did not grow: downloaded {down}, uploaded {up}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 
     leecher.shutdown(Duration::from_secs(30)).await.unwrap();
     seeder.shutdown(Duration::from_secs(30)).await.unwrap();
