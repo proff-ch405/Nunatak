@@ -29,6 +29,17 @@ fn options() -> SqliteConnectOptions {
         .busy_timeout(Duration::from_secs(10))
 }
 
+/// Begins a transaction that writes. `BEGIN IMMEDIATE` takes SQLite's write
+/// lock at the start, so while another writer holds it this one waits (up
+/// to the busy timeout). A plain `BEGIN` reads first and can fail at once
+/// with "database is locked" when it later tries to write after another
+/// writer committed.
+pub async fn begin_write(
+    pool: &SqlitePool,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 /// Opens (creating if needed) the database at `path` and applies migrations.
 pub async fn open(path: &Path) -> Result<SqlitePool, DbError> {
     let opts = options().filename(path).create_if_missing(true);

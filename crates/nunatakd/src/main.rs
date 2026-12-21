@@ -192,10 +192,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(engine) = engine {
         engine.stop().await;
     }
-    state.pool.close().await;
+    // Closing waits for queries in flight. A catalog sync writes in small
+    // batches, so this is normally quick; never let it outlast the
+    // container's stop timeout. SQLite rolls back anything unfinished.
+    if tokio::time::timeout(POOL_CLOSE_WAIT, state.pool.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("database still busy at shutdown; stopping anyway");
+    }
     tracing::info!("nunatakd stopped");
     Ok(())
 }
+
+/// Longest wait for database work in flight at shutdown.
+const POOL_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Resolves on SIGTERM (container stop) or Ctrl-C.
 async fn shutdown_signal() {

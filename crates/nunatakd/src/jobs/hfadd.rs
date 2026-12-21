@@ -165,7 +165,7 @@ pub async fn create(state: &AppState, req: &HfAddRequest) -> Result<Job, HfAddEr
         external_id,
     };
     let target_json = serde_json::to_value(&target).expect("target serializes");
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::db::begin_write(&state.pool).await?;
     let id: i64 =
         sqlx::query_scalar("INSERT INTO job (kind, target_json) VALUES (?1, ?2) RETURNING id")
             .bind(KIND)

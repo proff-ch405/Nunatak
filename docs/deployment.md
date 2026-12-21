@@ -39,6 +39,19 @@ Optional advice for common setups. Nunatak does not require any of these; it pro
 - `/api/v1/vpn` shows what Nunatak last read. Without `gluetun_url` it reports `configured: false`, and traffic goes out however the container's network sends it.
 - If replies to your LAN or private network are blocked, list those ranges in `FIREWALL_OUTBOUND_SUBNETS`.
 
+## macOS with Docker Desktop
+
+Docker Desktop runs Linux containers in a small virtual machine, so Nunatak runs on a Mac as it does on a Linux server. It suits trying Nunatak out and a modest library. A Mac that sleeps, or a laptop's disk, is a poor home for a large archive that should seed all the time.
+
+- The published image has Intel (`amd64`) and ARM (`arm64`) builds; Docker picks the one for your Mac. Building it yourself with `docker compose build` also gives a native build.
+- Folders mounted from macOS pass through Docker Desktop's file sharing. It is slower than a disk inside the virtual machine, but hardlinks and renames work between folders under one mount, so zero-copy migration still applies. **[test]**
+- An external drive under `/Volumes` must be listed in Docker Desktop's settings (Resources, File sharing) before a container can see it.
+- Nunatak's database is in the `config` folder next to the Compose file. If the log ever shows `database is locked` or `disk I/O error` there, keep the database in a Docker volume instead: replace `./config:/var/lib/nunatak` with a named volume such as `nunatak-data:/var/lib/nunatak` (declared under a top-level `volumes:` key), and put the config file into it with `docker compose cp`. **[test]**
+- Docker Desktop caps the memory and CPUs containers may use (Settings, Resources). The defaults are enough for a few hundred torrents. **[test]**
+- Incoming peer connections need port 6881 (TCP and UDP) forwarded on your router to the Mac, and allowed by the macOS firewall if it is on. UPnP and NAT-PMP from inside Docker Desktop's virtual machine cannot reach your router. Without incoming connections Nunatak still downloads; it reaches fewer peers.
+- Transfers stop while the Mac sleeps. To keep seeding, stop the Mac sleeping while on power: on a laptop, System Settings, Battery, Options; on a desktop, System Settings, Energy.
+- gluetun works on Docker Desktop: it needs `/dev/net/tun` and `NET_ADMIN`, which the Compose file already gives it. **[test]**
+
 ## Reaching the UI from elsewhere
 
 - Prefer a private network (a tailnet or other VPN into your LAN) or a reverse proxy with TLS to exposing a port to the internet.

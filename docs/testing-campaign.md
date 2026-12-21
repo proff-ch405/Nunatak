@@ -15,6 +15,7 @@ Useful while testing:
 - [ ] Pull the image: `docker pull ghcr.io/proff-ch405/nunatak:main` (or build with `docker compose build`). If the pull is refused, the package is private: make it public in the repository's package settings, or `docker login ghcr.io` on the server.
 - [ ] Copy `deploy/env.example` to `.env` and `deploy/nunatak.example.toml` to your config, and fill them in. Keep both out of git.
 - [ ] Start with **one small volume** and **no VPN** (`compose.novpn.yaml`). Add the rest later.
+- [ ] **On a Mac with Docker Desktop:** read the macOS section of `docs/deployment.md` first. Stages 1 to 8 and 10 to 13 can run there, with small budgets. Stage 9 (scale) and anything on NFS belong on the server. Check `docker image inspect -f '{{.Architecture}}' ghcr.io/proff-ch405/nunatak:main` says `arm64` on Apple Silicon.
 
 ## 1. First start
 

@@ -82,7 +82,7 @@ fn to_u64(n: i64) -> u64 {
 /// Brings the volume table in line with the configuration. Volumes missing
 /// from the configuration are marked inactive, not deleted.
 pub async fn sync_volumes(pool: &SqlitePool, specs: &[VolumeSpec]) -> Result<(), LedgerError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_write(pool).await?;
     sqlx::query("UPDATE volume SET active = 0")
         .execute(&mut *tx)
         .await?;

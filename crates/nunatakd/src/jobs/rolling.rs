@@ -568,7 +568,7 @@ async fn finish(
     .fetch_one(&state.pool)
     .await?;
     let total = u64::try_from(total).unwrap_or(0);
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::db::begin_write(&state.pool).await?;
     sqlx::query(
         "UPDATE placement SET volume_id = ?2, save_path = ?3, engine_state = 'seeding'
          WHERE torrent_id = ?1",
