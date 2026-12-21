@@ -610,7 +610,7 @@ async fn switch(
         .await
         .map_err(engine_error)?;
     let disk_paths = disk_paths(&state.pool, target.torrent_id).await?;
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::db::begin_write(&state.pool).await?;
     sqlx::query("UPDATE placement SET volume_id = ?2, save_path = ?3 WHERE torrent_id = ?1")
         .bind(target.torrent_id)
         .bind(volume_id)

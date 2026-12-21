@@ -210,7 +210,7 @@ pub async fn create(
     if !selection.is_all() {
         target["files"] = serde_json::json!(selection);
     }
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::db::begin_write(&state.pool).await?;
     let inserted = sqlx::query(
         "INSERT INTO job (kind, torrent_id, target_json) VALUES (?1, ?2, ?3) RETURNING id",
     )

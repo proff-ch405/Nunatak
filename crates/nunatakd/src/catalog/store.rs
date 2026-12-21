@@ -1,6 +1,8 @@
 //! Writes catalog items to the database.
 //!
-//! A full sync upserts every item in one transaction. Listings the provider
+//! A full sync upserts items in batches of [`BATCH`], each its own
+//! transaction, so no sync holds the database's write lock for long and
+//! other writers (and shutdown) wait at most one batch. Listings the provider
 //! no longer reports are not deleted: their `stale_count` goes up by one per
 //! sync, so planning can wait for several misses in a row before acting.
 
@@ -13,6 +15,14 @@ macro_rules! now {
         "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
     };
 }
+
+/// Items written per transaction during a sync.
+pub const BATCH: usize = 100;
+/// Pause between batches. SQLite's busy handler checks a waiting writer's
+/// turn about every 100 ms; without a gap at least that long, a sync that
+/// takes the lock again at once can starve other writers until they fail
+/// with "database is locked".
+const BATCH_GAP: std::time::Duration = std::time::Duration::from_millis(110);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -357,7 +367,7 @@ pub async fn apply_full_sync(
         items: items.len() as u64,
         ..SyncStats::default()
     };
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_write(pool).await?;
     // Timestamps cannot tell two syncs in the same millisecond apart; a
     // counter can.
     let generation: i64 = sqlx::query(
@@ -375,10 +385,22 @@ pub async fn apply_full_sync(
             .await?
             .get(0);
 
-    for item in items {
-        upsert_item(&mut tx, provider_id, item, generation, &mut stats).await?;
+    tx.commit().await?;
+
+    // An interrupted sync leaves some items seen in this generation; the
+    // next one starts a new generation and sees them all again.
+    for batch in items.chunks(BATCH) {
+        let mut tx = crate::db::begin_write(pool).await?;
+        for item in batch {
+            upsert_item(&mut tx, provider_id, item, generation, &mut stats).await?;
+        }
+        tx.commit().await?;
+        if items.len() > BATCH {
+            tokio::time::sleep(BATCH_GAP).await;
+        }
     }
 
+    let mut tx = crate::db::begin_write(pool).await?;
     // Guard against a truncated answer marking most of the catalog stale.
     if previous == 0 || (items.len() as i64) * 2 >= previous {
         stats.marked_stale = sqlx::query(
@@ -419,16 +441,21 @@ pub async fn apply_listings(
         items: items.len() as u64,
         ..SyncStats::default()
     };
-    let mut tx = pool.begin().await?;
     let generation: i64 = sqlx::query("SELECT sync_generation FROM provider WHERE id = ?1")
         .bind(provider_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(pool)
         .await?
         .get(0);
-    for item in items {
-        upsert_item(&mut tx, provider_id, item, generation, &mut stats).await?;
+    for batch in items.chunks(BATCH) {
+        let mut tx = crate::db::begin_write(pool).await?;
+        for item in batch {
+            upsert_item(&mut tx, provider_id, item, generation, &mut stats).await?;
+        }
+        tx.commit().await?;
+        if items.len() > BATCH {
+            tokio::time::sleep(BATCH_GAP).await;
+        }
     }
-    tx.commit().await?;
     Ok(stats)
 }
 
@@ -509,6 +536,38 @@ mod tests {
 
     async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
         sqlx::query(sql).fetch_one(pool).await.unwrap().get(0)
+    }
+
+    fn numbered(i: usize) -> CatalogItem {
+        let mut it = item("x", &format!("o/m{i}"), &[("w.bin", "3")]);
+        it.external_id = format!("id{i}");
+        let t = it.torrent.as_mut().unwrap();
+        t.infohash_v1 = Some(format!("{i:040x}"));
+        t.infohash_v2 = Some(format!("{i:064x}"));
+        it
+    }
+
+    #[tokio::test]
+    async fn a_sync_larger_than_one_batch_is_written_whole_and_marks_stale() {
+        let pool = db::open_in_memory().await.unwrap();
+        let p = ensure_provider(&pool, "test", "test").await.unwrap();
+        let all: Vec<_> = (0..BATCH * 2 + 50).map(numbered).collect();
+        let s1 = apply_full_sync(&pool, p, &all, None).await.unwrap();
+        assert_eq!(s1.new_listings, all.len() as u64);
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM listing").await,
+            all.len() as i64
+        );
+
+        // The next sync lists all but the first BATCH: only those go stale.
+        let s2 = apply_full_sync(&pool, p, &all[BATCH..], None)
+            .await
+            .unwrap();
+        assert_eq!(s2.marked_stale, BATCH as u64);
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM listing WHERE stale_count > 0").await,
+            BATCH as i64
+        );
     }
 
     #[tokio::test]

@@ -199,7 +199,7 @@ async fn hash_password(password: String) -> Result<String, PasswordError> {
 pub async fn set_password(pool: &SqlitePool, password: &str) -> Result<(), PasswordError> {
     check_strength(password)?;
     let hash = hash_password(password.to_owned()).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_write(pool).await?;
     sqlx::query(concat!(
         "INSERT INTO admin (id, password_hash) VALUES (1, ?1)
          ON CONFLICT (id) DO UPDATE SET password_hash = excluded.password_hash, updated_at = ",

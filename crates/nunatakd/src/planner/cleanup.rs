@@ -132,7 +132,7 @@ pub async fn remove(state: &AppState, torrent_id: i64) -> Result<u64, RemoveErro
         }
     }
     let prefix = relative(Path::new(&volume_path), &save_path);
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::db::begin_write(&state.pool).await?;
     sqlx::query(
         "DELETE FROM replica WHERE volume_id = ?1 AND rel_path > ?2 || '/' AND rel_path < ?2 || '0'",
     )
